@@ -32,10 +32,11 @@ export const QUIZ_TEAMS: { name: string; color: string }[] = [
   { name: "Challengers", color: "#f5a524" },
 ];
 
-// Everything except City (the only structure) and TransportShip (the boat).
+// Only TransportShip (the boat) stays buildable. Cities are quiz-master
+// grants only — players cannot build them, and NPC nations don't either.
 const DISABLED_UNITS = (
   Object.values(UnitType) as UnitType[]
-).filter((u) => u !== UnitType.City && u !== UnitType.TransportShip);
+).filter((u) => u !== UnitType.TransportShip);
 
 let teams: QuizTeam[] | null = null;
 let activeIndex = 0;
@@ -103,6 +104,8 @@ export function attachQuizRunner(
 ): void {
   runner = r;
   switchPlayer = onSwitch;
+  // Debug/testing handle (also handy for the quiz-master console).
+  (window as unknown as { __quizRunner?: ClientGameRunner }).__quizRunner = r;
   initQuizUI();
 }
 
@@ -358,7 +361,7 @@ function buildMasterPanel(): void {
   const hint = el(
     "div",
     { fontSize: "13px", opacity: "0.8", textAlign: "center" },
-    "Assign a city: pick a team, set its level, then tap a city on the map. Reward buttons add troops instantly.",
+    "Assign a city: pick a team, set its level, then tap a land tile on the map to build it there. Troops buttons add or remove instantly.",
   );
   masterPanel.appendChild(hint);
 
@@ -405,15 +408,18 @@ function buildMasterPanel(): void {
     row.appendChild(levelRow);
 
     const btnRow = el("div", { display: "flex", gap: "8px", flexWrap: "wrap" });
-    const assign = bigButton("Assign City", "#7c3aed", () => {
+    const assign = bigButton("Add City", "#7c3aed", () => {
       setPendingCityAssign(i);
-      toast(`Tap a city on the map to assign it to ${team.name}`, true);
+      toast(`Tap a land tile on the map to build a city for ${team.name}`, true);
     });
     assign.dataset.assignTeam = String(i);
     btnRow.appendChild(assign);
-    btnRow.appendChild(bigButton("+50k", "#166534", () => rewardTroops(i, 50_000)));
-    btnRow.appendChild(bigButton("+100k", "#15803d", () => rewardTroops(i, 100_000)));
-    btnRow.appendChild(bigButton("+250k", "#16a34a", () => rewardTroops(i, 250_000)));
+    btnRow.appendChild(bigButton("-50k", "#7f1d1d", () => rewardTroops(i, -50_000)));
+    btnRow.appendChild(bigButton("-10k", "#991b1b", () => rewardTroops(i, -10_000)));
+    btnRow.appendChild(bigButton("+10k", "#166534", () => rewardTroops(i, 10_000)));
+    btnRow.appendChild(bigButton("+50k", "#15803d", () => rewardTroops(i, 50_000)));
+    btnRow.appendChild(bigButton("+100k", "#16a34a", () => rewardTroops(i, 100_000)));
+    btnRow.appendChild(bigButton("+250k", "#65a30d", () => rewardTroops(i, 250_000)));
     row.appendChild(btnRow);
     masterPanel.appendChild(row);
   }
@@ -425,7 +431,7 @@ function refreshMasterPanel(): void {
   masterPanel.querySelectorAll<HTMLButtonElement>("[data-assign-team]").forEach((b) => {
     const i = parseInt(b.dataset.assignTeam ?? "-1", 10);
     const pending = pendingCityAssign === i;
-    b.textContent = pending ? "Tap a city…" : "Assign City";
+    b.textContent = pending ? "Tap a tile…" : "Add City";
     b.style.outline = pending ? "3px solid #fff" : "none";
   });
 }

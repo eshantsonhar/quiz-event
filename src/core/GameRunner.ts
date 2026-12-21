@@ -1,5 +1,6 @@
 import { placeName, placeSpawnName } from "../client/hud/NameBoxCalculator";
 import { Config } from "./configuration/Config";
+import { CityExecution } from "./execution/CityExecution";
 import { DoomsdayClockExecution } from "./execution/DoomsdayClockExecution";
 import { Executor } from "./execution/ExecutionManager";
 import { RecomputeRailClusterExecution } from "./execution/RecomputeRailClusterExecution";
@@ -400,41 +401,43 @@ export class GameRunner {
           return { ok: false, message: "missing tile" };
         }
         const ref = this.game.ref(action.x, action.y);
-        if (!this.game.isValidRef(ref)) {
+        if (!this.game.isValidRef(ref) || !this.game.isLand(ref)) {
           return { ok: false, message: "invalid tile" };
         }
-        // Nearest city unit to the clicked tile.
-        const cities = this.game.units(UnitType.City);
-        let best: (typeof cities)[number] | null = null;
-        let bestDist = Infinity;
-        for (const c of cities) {
-          if (c.isMarkedForDeletion() || c.isUnderConstruction()) continue;
-          const d = this.game.manhattanDist(c.tile(), ref);
-          if (d < bestDist) {
-            bestDist = d;
-            best = c;
-          }
-        }
-        if (best === null || bestDist > 12) {
-          return { ok: false, message: "no city near tile" };
-        }
-        // Conquer the city's tile first: PlayerExecution deletes structures
-        // whose tile has no player owner.
-        player.conquer(best.tile());
-        if (best.owner() !== player) {
-          player.captureUnit(best);
+        // Reject a second city on the same tile.
+        const clash = this.game
+          .units(UnitType.City)
+          .some((c) => !c.isMarkedForDeletion() && c.tile() === ref);
+        if (clash) {
+          return { ok: false, message: "a city already stands there" };
         }
         const level = Math.max(1, Math.min(10, action.level ?? 1));
-        (best as UnitImpl).setLevel(level);
+        try {
+          player.conquer(ref);
+          const unit = player.buildUnit(UnitType.City, ref, {}, {
+            free: true,
+            ignoreDisabled: true,
+          });
+          (unit as UnitImpl).setLevel(level);
+          this.game.addExecution(new CityExecution(unit));
+        } catch (e) {
+          return {
+            ok: false,
+            message: e instanceof Error ? e.message : String(e),
+          };
+        }
         return {
           ok: true,
-          message: `granted city level ${level} to ${player.name()}`,
+          message: `built level ${level} city for ${player.name()}`,
         };
       }
       case "add_troops": {
-        const amount = Math.max(0, Math.floor(action.amount ?? 0));
+        const amount = Math.floor(action.amount ?? 0);
         player.addTroops(amount);
-        return { ok: true, message: `+${amount} troops` };
+        return {
+          ok: true,
+          message: `${amount >= 0 ? "+" : ""}${amount} troops`,
+        };
       }
       case "set_troops": {
         const amount = Math.max(0, Math.floor(action.amount ?? 0));

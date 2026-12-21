@@ -691,6 +691,7 @@ export interface Player {
     type: T,
     spawnTile: TileRef,
     params: UnitParams<T>,
+    opts?: { free?: boolean; ignoreDisabled?: boolean },
   ): Unit;
 
   // Returns the existing unit that can be upgraded,

@@ -1393,8 +1393,9 @@ export class PlayerImpl implements Player {
     type: T,
     spawnTile: TileRef,
     params: UnitParams<T>,
+    opts?: { free?: boolean; ignoreDisabled?: boolean },
   ): Unit {
-    if (this.mg.config().isUnitDisabled(type)) {
+    if (!opts?.ignoreDisabled && this.mg.config().isUnitDisabled(type)) {
       throw new Error(
         `Attempted to build disabled unit ${type} at tile ${spawnTile} by player ${this.name()}`,
       );
@@ -1412,7 +1413,9 @@ export class PlayerImpl implements Player {
     this._units.push(b);
     this._myUnitsVersion++;
     this.recordUnitConstructed(type);
-    this.removeGold(cost);
+    if (!opts?.free) {
+      this.removeGold(cost);
+    }
     this.removeTroops("troops" in params ? (params.troops ?? 0) : 0);
     this.mg.addUpdate(b.toUpdate());
     this.mg.addUnit(b);
