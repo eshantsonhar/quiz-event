@@ -1,0 +1,10 @@
+import { chromium } from "playwright";
+const browser = await chromium.launch({ args: ["--enable-unsafe-swiftshader"] });
+const page = await browser.newPage();
+page.on("response", (r) => { if (r.status() >= 400) console.log("HTTP", r.status(), r.url()); });
+page.on("pageerror", (e) => console.log("PAGEERROR:", e.message.slice(0,300)));
+page.on("console", (m) => { if (m.type()==="error") console.log("CONSOLE:", m.text().slice(0,300)); });
+await page.goto("http://127.0.0.1:4173/", { waitUntil: "load", timeout: 60000 });
+await page.waitForTimeout(30000);
+console.log("done waiting");
+await browser.close();

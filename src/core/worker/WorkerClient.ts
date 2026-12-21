@@ -95,7 +95,10 @@ export class WorkerClient {
         id: messageId,
         gameStartInfo: this.gameStartInfo,
         clientID: this.clientID,
-        cdnBase: getCdnBase(),
+        // Blob workers have no usable base URL, so root-relative asset paths
+        // (e.g. /maps/world/manifest.json) fail to resolve inside them. Fall
+        // back to the page origin so every asset fetch is absolute.
+        cdnBase: getCdnBase() || window.location.origin,
         snapshot: this.snapshotToRestore,
       });
 

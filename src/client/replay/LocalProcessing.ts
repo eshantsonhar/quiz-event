@@ -87,7 +87,10 @@ export function processInBrowser(
         stop();
         handlers.onError(e.message || "the replay worker failed", false);
       });
-      const request: ProcessorRequest = { record, cdnBase: getCdnBase() };
+      const request: ProcessorRequest = {
+        record,
+        cdnBase: getCdnBase() || window.location.origin,
+      };
       w.postMessage(request);
     },
     (err: unknown) => {

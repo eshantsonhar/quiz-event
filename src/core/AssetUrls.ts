@@ -72,7 +72,11 @@ export function buildAssetUrl(
     return baseUrl ? `${baseUrl.replace(/\/+$/, "")}${directUrl}` : directUrl;
   }
 
-  return `/${encodeAssetPath(normalizedPath)}`;
+  const encodedPath = encodeAssetPath(normalizedPath);
+  if (baseUrl) {
+    return `${baseUrl.replace(/\/+$/, "")}/${encodedPath}`;
+  }
+  return `/${encodedPath}`;
 }
 
 declare global {

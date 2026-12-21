@@ -48,10 +48,17 @@ export function initGL(
   canvas: HTMLCanvasElement,
   attrs: WebGLContextAttributes = {},
 ): GLResult {
+  // ?allow-software-gl opts out of the GPU-only gate for machines where a
+  // slow software context is better than no game at all (e.g. the
+  // quiz-event display). Unplayable-slow, but reachable.
+  const allowSoftware =
+    typeof location !== "undefined" &&
+    new URLSearchParams(location.search).has("allow-software-gl");
+
   // 1. demand a GPU-accelerated context
   const accel = canvas.getContext("webgl2", {
     ...attrs,
-    failIfMajorPerformanceCaveat: true,
+    failIfMajorPerformanceCaveat: !allowSoftware,
   });
   if (accel) {
     // failIfMajorPerformanceCaveat does NOT reliably reject a software context
@@ -60,7 +67,7 @@ export function initGL(
     // So inspect the renderer and gate if it's software; the game is unplayable
     // (~1fps) on it either way.
     const renderer = readRenderer(accel);
-    if (SOFTWARE_RENDERER.test(renderer)) {
+    if (!allowSoftware && SOFTWARE_RENDERER.test(renderer)) {
       return { gl: null, status: "software", renderer };
     }
     // Fingerprinting protection caps texture sizes on an otherwise
@@ -79,6 +86,13 @@ export function initGL(
   if (!probe) return { gl: null, status: "unsupported", renderer: "" };
 
   // WebGL2 exists but couldn't be obtained accelerated → treat as software.
+  if (allowSoftware && probe) {
+    const maxTextureSize = Number(probe.getParameter(probe.MAX_TEXTURE_SIZE));
+    const renderer = readRenderer(probe);
+    if (maxTextureSize >= REQUIRED_TEXTURE_SIZE) {
+      return { gl: probe, status: "limited", renderer, maxTextureSize };
+    }
+  }
   return { gl: null, status: "software", renderer: readRenderer(probe) };
 }
 
