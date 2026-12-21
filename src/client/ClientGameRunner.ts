@@ -69,7 +69,11 @@ import {
   SendUpgradeStructureIntentEvent,
   Transport,
 } from "./Transport";
-import { attachQuizRunner, handleMapClick } from "./QuizMode";
+import {
+  attachQuizRunner,
+  handleMapClick,
+  isQuizGameStartInfo,
+} from "./QuizMode";
 import { createCanvas } from "./Utils";
 import { WebGLFrameBuilder } from "./WebGLFrameBuilder";
 import { MapLayerController } from "./controllers/MapLayerController";
@@ -288,7 +292,7 @@ export function joinLobby(
           currentGameRunner = r;
           r.start();
           // Quiz-event mode: enable team switching + quiz-master admin tools.
-          if (lobbyConfig.gameStartInfo !== undefined) {
+          if (isQuizGameStartInfo(lobbyConfig.gameStartInfo)) {
             attachQuizRunner(r, (id) => {
               clientID = id;
               transport.setActiveClientID(id);
@@ -722,6 +726,7 @@ async function createClientGame(
     lobbyConfig.playerClanTag,
     lobbyConfig.gameStartInfo.gameID,
     lobbyConfig.gameStartInfo.players,
+    isQuizGameStartInfo(lobbyConfig.gameStartInfo),
   );
 
   // Transparent fullscreen overlay used purely as the pointer-event /

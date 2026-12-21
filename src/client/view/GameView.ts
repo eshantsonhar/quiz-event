@@ -150,6 +150,10 @@ export class GameView implements GameMap {
     private _myClanTag: string | null,
     private _gameID: GameID,
     humans: Player[],
+    // Quiz-event mode: all four teams are "the local player" on one device,
+    // so the privacy rename of the active clientID would clobber a team's
+    // display name. Skip it and let gameStartInfo usernames stand.
+    private _skipLocalRename = false,
   ) {
     this._map = this._mapData.gameMap;
     this.lastUpdate = null;
@@ -307,7 +311,11 @@ export class GameView implements GameMap {
       // Replace the local player's name/displayName with their own stored values.
       // This way the user does not know they are being censored. clientID is
       // static — present only on first emission — so this branch only runs once.
-      if (pu.clientID !== undefined && pu.clientID === this._myClientID) {
+      if (
+        !this._skipLocalRename &&
+        pu.clientID !== undefined &&
+        pu.clientID === this._myClientID
+      ) {
         pu.name = this._myUsername;
         pu.displayName = myDisplayName;
         pu.clanTag = this._myClanTag;

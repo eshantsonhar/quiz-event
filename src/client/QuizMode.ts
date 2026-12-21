@@ -56,11 +56,18 @@ export function quizActiveClientID(): ClientID | undefined {
   return teams?.[activeIndex]?.clientID;
 }
 
+let quizGameStartInfo: GameStartInfo | null = null;
+
+/** True only for the auto-started quiz game (not other singleplayer games). */
+export function isQuizGameStartInfo(info: GameStartInfo | undefined): boolean {
+  return info !== undefined && info === quizGameStartInfo;
+}
+
 /** GameStartInfo for the auto-started quiz game. */
 export function buildQuizGameStartInfo(): GameStartInfo {
   const ts = getTeams();
   cityLevels = [1, 1, 1, 1];
-  return {
+  quizGameStartInfo = {
     gameID: generateID(),
     lobbyCreatedAt: Date.now(),
     config: {
@@ -86,6 +93,7 @@ export function buildQuizGameStartInfo(): GameStartInfo {
       cosmetics: { color: { color: t.color } },
     })),
   };
+  return quizGameStartInfo;
 }
 
 /** Called once the local game runner exists. */
