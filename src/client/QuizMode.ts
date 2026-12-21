@@ -181,7 +181,7 @@ export function setPendingCityAssign(teamIndex: number | null): void {
 }
 
 export function setCityLevel(teamIndex: number, level: number): void {
-  cityLevels[teamIndex] = Math.max(1, Math.min(10, level));
+  cityLevels[teamIndex] = Math.max(1, Math.min(100, level));
   refreshMasterPanel();
 }
 
@@ -425,7 +425,7 @@ function buildMasterPanel(): void {
     }) as HTMLInputElement;
     lvl.type = "range";
     lvl.min = "1";
-    lvl.max = "10";
+    lvl.max = "100";
     lvl.value = String(cityLevels[i]);
     const lvlVal = el("span", { fontSize: "18px", fontWeight: "900", minWidth: "24px" }, String(cityLevels[i]));
     lvl.oninput = () => {

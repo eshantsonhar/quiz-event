@@ -415,7 +415,7 @@ export class GameRunner {
         if (clash) {
           return { ok: false, message: "a city already stands there" };
         }
-        const level = Math.max(1, Math.min(10, action.level ?? 1));
+        const level = Math.max(1, Math.min(100, action.level ?? 1));
         // Mutate inside the next tick so the unit/tile updates reach clients;
         // addUpdate() between ticks writes into the already-sent map.
         this.game.queueAdminOp(() => {
