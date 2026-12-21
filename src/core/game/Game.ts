@@ -839,6 +839,13 @@ export interface Game extends GameMap {
   inSpawnPhase(): boolean;
   endSpawnPhase(): void;
   executeNextTick(): GameUpdates;
+
+  /**
+   * Quiz-master admin channel: queues a mutation to run at the start of the
+   * next tick, inside the fresh updates map, so its addUpdate() calls reach
+   * clients. Mutating between ticks would write into the already-sent map.
+   */
+  queueAdminOp(op: () => void): void;
   drainPackedTileUpdates(): Uint32Array;
   recordMotionPlan(record: MotionPlanRecord): void;
   drainPackedMotionPlans(): Uint32Array | null;

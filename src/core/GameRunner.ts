@@ -401,7 +401,11 @@ export class GameRunner {
           return { ok: false, message: "missing tile" };
         }
         const ref = this.game.ref(action.x, action.y);
-        if (!this.game.isValidRef(ref) || !this.game.isLand(ref)) {
+        if (
+          !this.game.isValidRef(ref) ||
+          !this.game.isLand(ref) ||
+          this.game.isImpassable(ref)
+        ) {
           return { ok: false, message: "invalid tile" };
         }
         // Reject a second city on the same tile.
@@ -412,7 +416,9 @@ export class GameRunner {
           return { ok: false, message: "a city already stands there" };
         }
         const level = Math.max(1, Math.min(10, action.level ?? 1));
-        try {
+        // Mutate inside the next tick so the unit/tile updates reach clients;
+        // addUpdate() between ticks writes into the already-sent map.
+        this.game.queueAdminOp(() => {
           player.conquer(ref);
           const unit = player.buildUnit(UnitType.City, ref, {}, {
             free: true,
@@ -420,15 +426,10 @@ export class GameRunner {
           });
           (unit as UnitImpl).setLevel(level);
           this.game.addExecution(new CityExecution(unit));
-        } catch (e) {
-          return {
-            ok: false,
-            message: e instanceof Error ? e.message : String(e),
-          };
-        }
+        });
         return {
           ok: true,
-          message: `built level ${level} city for ${player.name()}`,
+          message: `building level ${level} city for ${player.name()}`,
         };
       }
       case "add_troops": {

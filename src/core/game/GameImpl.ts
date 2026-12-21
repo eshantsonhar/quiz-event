@@ -523,9 +523,26 @@ export class GameImpl implements Game {
     return this._ticks;
   }
 
+  private _adminOps: (() => void)[] = [];
+
+  queueAdminOp(op: () => void): void {
+    this._adminOps.push(op);
+  }
+
   executeNextTick(): GameUpdates {
     this.updates = createGameUpdatesMap();
     this.tileUpdatePairs.length = 0;
+    if (this._adminOps.length > 0) {
+      const ops = this._adminOps;
+      this._adminOps = [];
+      for (const op of ops) {
+        try {
+          op();
+        } catch (e) {
+          console.error("admin op failed:", e);
+        }
+      }
+    }
     this.execs.forEach((e) => {
       if (
         (!this.inSpawnPhase() || e.activeDuringSpawnPhase()) &&
