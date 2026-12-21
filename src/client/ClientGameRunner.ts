@@ -981,6 +981,21 @@ export class ClientGameRunner {
     return this.worker.adminAction(action);
   }
 
+  /** Live stats for the quiz-master panel: troops, cap, city count. */
+  public playerStats(clientID: ClientID): {
+    troops: number;
+    maxTroops: number;
+    cities: number;
+  } | null {
+    const p = this.gameView.playerByClientID(clientID);
+    if (p === null) return null;
+    return {
+      troops: p.troops(),
+      maxTroops: this.gameView.config().maxTroops(p),
+      cities: p.units(UnitType.City).length,
+    };
+  }
+
   /**
    * Determines whether window closing should be prevented.
    *

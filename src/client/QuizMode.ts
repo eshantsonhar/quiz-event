@@ -286,6 +286,27 @@ function initQuizUI(): void {
   document.body.appendChild(uiRoot);
   buildMasterPanel();
   refreshTeamBar();
+  // Live troops/cap/city-count stats per team for the quiz master.
+  setInterval(refreshMasterStats, 1000);
+}
+
+function fmtTroops(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
+  return String(Math.round(n));
+}
+
+function refreshMasterStats(): void {
+  if (masterPanel === null || runner === null) return;
+  masterPanel
+    .querySelectorAll<HTMLElement>("[data-team-stats]")
+    .forEach((statsEl) => {
+      const i = parseInt(statsEl.dataset.teamStats ?? "-1", 10);
+      const s = runner?.playerStats(getTeams()[i].clientID);
+      statsEl.textContent = s
+        ? `${fmtTroops(s.troops)}/${fmtTroops(s.maxTroops)} · ${s.cities} cities`
+        : "—";
+    });
 }
 
 function refreshTeamBar(): void {
@@ -378,9 +399,16 @@ function buildMasterPanel(): void {
     });
     const name = el(
       "div",
-      { fontSize: "18px", fontWeight: "900" },
+      { fontSize: "18px", fontWeight: "900", display: "flex", justifyContent: "space-between", alignItems: "center" },
       team.name,
     );
+    const stats = el(
+      "span",
+      { fontSize: "13px", fontWeight: "700", opacity: "0.85", fontVariantNumeric: "tabular-nums" },
+      "—",
+    );
+    stats.dataset.teamStats = String(i);
+    name.appendChild(stats);
     row.appendChild(name);
 
     const levelRow = el("div", { display: "flex", alignItems: "center", gap: "8px" });
