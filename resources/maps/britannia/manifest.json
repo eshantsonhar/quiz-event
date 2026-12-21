@@ -1,153 +1,124 @@
 {
+  "categories": ["europe"],
+  "id": "Britannia",
   "map": {
-    "height": 1396,
-    "num_land_tiles": 938800,
-    "width": 2000
+    "height": 2088,
+    "num_land_tiles": 1183898,
+    "width": 1600
   },
-  "mini_map": {
-    "height": 698,
-    "num_land_tiles": 231151,
-    "width": 1000
+  "map16x": {
+    "height": 522,
+    "num_land_tiles": 70110,
+    "width": 400
   },
+  "map4x": {
+    "height": 1044,
+    "num_land_tiles": 290479,
+    "width": 800
+  },
+  "multiplayer_frequency": 5,
   "name": "Britannia",
   "nations": [
     {
-      "coordinates": [960, 1258],
-      "flag": "1_Dumnonia",
-      "name": "Dumnonia",
-      "strength": 1
+      "coordinates": [1539, 1915],
+      "flag": "fr",
+      "name": "Pas-de-Calais"
     },
     {
-      "coordinates": [918, 1088],
-      "flag": "1_Dyfed",
-      "name": "Dyfed",
-      "strength": 1
+      "coordinates": [214, 1242],
+      "flag": "ie",
+      "name": "Mayo"
     },
     {
-      "coordinates": [1114, 1108],
-      "flag": "1_Gwent",
-      "name": "Gwent",
-      "strength": 1
+      "coordinates": [189, 1605],
+      "flag": "ie",
+      "name": "Kerry"
     },
     {
-      "coordinates": [1048, 936],
-      "flag": "1_Gwynedd",
-      "name": "Gwynedd",
-      "strength": 2
+      "coordinates": [257, 1458],
+      "flag": "ie",
+      "name": "Clare"
     },
     {
-      "coordinates": [1108, 986],
-      "flag": "1_Powys",
-      "name": "Powys",
-      "strength": 2
+      "coordinates": [527, 1295],
+      "flag": "ie",
+      "name": "Meath"
     },
     {
-      "coordinates": [952, 536],
-      "flag": "1_Strathclyde",
-      "name": "Strathclyde",
-      "strength": 2
+      "coordinates": [703, 431],
+      "flag": "gb-sct",
+      "name": "Highland"
     },
     {
-      "coordinates": [748, 556],
-      "flag": "1_Dalriata",
-      "name": "Dalriata",
-      "strength": 1
+      "coordinates": [611, 690],
+      "flag": "gb-sct",
+      "name": "Argyll and Bute"
     },
     {
-      "coordinates": [1228, 1176],
-      "flag": "1_Wessex",
-      "name": "Wessex",
-      "strength": 3
+      "coordinates": [1118, 1202],
+      "flag": "gb-eng",
+      "name": "North Yorkshire"
     },
     {
-      "coordinates": [1442, 1226],
-      "flag": "1_Sussex",
-      "name": "Sussex",
-      "strength": 1
+      "coordinates": [971, 517],
+      "flag": "gb-sct",
+      "name": "Aberdeenshire"
     },
     {
-      "coordinates": [1600, 1188],
-      "flag": "1_Kent",
-      "name": "Kent",
-      "strength": 2
+      "coordinates": [951, 1088],
+      "flag": "gb-eng",
+      "name": "Cumbria"
     },
     {
-      "coordinates": [1621, 1085],
-      "flag": "1_Essex",
-      "name": "Essex",
-      "strength": 1
+      "coordinates": [846, 1000],
+      "flag": "gb-sct",
+      "name": "Dumfries and Galloway"
     },
     {
-      "coordinates": [1707, 1018],
-      "flag": "1_East Anglia",
-      "name": "East Anglia",
-      "strength": 2
+      "coordinates": [856, 672],
+      "flag": "gb-sct",
+      "name": "Perthshire and Kinross"
     },
     {
-      "coordinates": [1370, 1002],
-      "flag": "1_Mercia",
-      "name": "Mercia",
-      "strength": 3
+      "coordinates": [1271, 1403],
+      "flag": "gb-eng",
+      "name": "Lincolnshire"
     },
     {
-      "coordinates": [1298, 724],
-      "flag": "1_Northumbria",
-      "name": "Northumbria",
-      "strength": 2
+      "coordinates": [867, 1883],
+      "flag": "gb-eng",
+      "name": "Devon"
     },
     {
-      "coordinates": [962, 366],
-      "flag": "1_Fortriu",
-      "name": "Fortriu",
-      "strength": 2
+      "coordinates": [1051, 946],
+      "flag": "gb-eng",
+      "name": "Northumberland"
     },
     {
-      "coordinates": [272, 1041],
-      "flag": "1_Munster",
-      "name": "Munster",
-      "strength": 2
+      "coordinates": [1400, 1495],
+      "flag": "gb-eng",
+      "name": "Norfolk"
     },
     {
-      "coordinates": [264, 830],
-      "flag": "1_Connacht",
-      "name": "Connacht",
-      "strength": 2
+      "coordinates": [902, 1569],
+      "flag": "gb-wls",
+      "name": "Powys"
     },
     {
-      "coordinates": [608, 975],
-      "flag": "1_Laigin",
-      "name": "Laigin",
-      "strength": 2
+      "coordinates": [1407, 1584],
+      "flag": "gb-eng",
+      "name": "Suffolk"
     },
     {
-      "coordinates": [564, 845],
-      "flag": "1_Southern Ui Neill",
-      "name": "Southern Uí Néill",
-      "strength": 3
+      "coordinates": [1148, 1820],
+      "flag": "gb-eng",
+      "name": "Hampshire"
     },
     {
-      "coordinates": [639, 680],
-      "flag": "1_Ulaid",
-      "name": "Ulaid",
-      "strength": 2
-    },
-    {
-      "coordinates": [509, 759],
-      "flag": "1_Airgialla",
-      "name": "Airgialla",
-      "strength": 2
-    },
-    {
-      "coordinates": [416, 678],
-      "flag": "1_Northern Ui Neill",
-      "name": "Northern Uí Néill",
-      "strength": 3
-    },
-    {
-      "coordinates": [1869, 1308],
-      "flag": "1_Franks",
-      "name": "Franks",
-      "strength": 3
+      "coordinates": [404, 1146],
+      "name": "Fermanagh"
     }
-  ]
+  ],
+  "themes": ["europe"],
+  "translation_key": "map.britannia"
 }

@@ -1,25 +1,29 @@
+import { base64url } from "jose";
+import { Logger } from "winston";
+import { ReservedClanTagsResponseSchema } from "../core/ClanApiSchemas";
+import { CosmeticsSchema } from "../core/CosmeticSchemas";
+import { startPolling } from "./PollingLoop";
 import {
   FailOpenPrivilegeChecker,
   PrivilegeChecker,
   PrivilegeCheckerImpl,
 } from "./Privilege";
-import { CosmeticsSchema } from "../core/CosmeticSchemas";
-import { Logger } from "winston";
-import { base64url } from "jose";
 
-// Refreshes the privilege checker every 5 minutes.
+// Refreshes the privilege checker every 3 minutes.
 // WARNING: This fails open if cosmetics.json is not available.
 export class PrivilegeRefresher {
   private privilegeChecker: PrivilegeChecker | null = null;
-  private readonly failOpenPrivilegeChecker: PrivilegeChecker =
+  private failOpenPrivilegeChecker: PrivilegeChecker =
     new FailOpenPrivilegeChecker();
 
-  private readonly log: Logger;
+  private log: Logger;
 
   constructor(
-    private readonly endpoint: string,
+    private cosmeticsEndpoint: string,
+    private apiKey: string,
+    private reservedClanTagsEndpoint: string,
     parentLog: Logger,
-    private readonly refreshInterval: number = 1000 * 60 * 3,
+    private refreshInterval: number = 1000 * 60 * 3,
   ) {
     this.log = parentLog.child({ comp: "privilege-refresher" });
   }
@@ -28,12 +32,7 @@ export class PrivilegeRefresher {
     this.log.info(
       `Starting privilege refresher with interval ${this.refreshInterval}`,
     );
-    // Add some jitter to the initial load and the interval.
-    setTimeout(() => this.loadPrivilegeChecker(), Math.random() * 1000);
-    setInterval(
-      () => this.loadPrivilegeChecker(),
-      this.refreshInterval + Math.random() * 1000,
-    );
+    startPolling(() => this.loadPrivilegeChecker(), this.refreshInterval);
   }
 
   public get(): PrivilegeChecker {
@@ -41,27 +40,68 @@ export class PrivilegeRefresher {
   }
 
   private async loadPrivilegeChecker(): Promise<void> {
-    this.log.info(`Loading privilege checker from ${this.endpoint}`);
+    this.log.info(`Loading privilege checker`);
     try {
-      const response = await fetch(this.endpoint);
-      if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
+      const fetchWithTimeout = async (url: string) => {
+        try {
+          return await fetch(url, {
+            signal: AbortSignal.timeout(5000),
+            headers: { "x-api-key": this.apiKey },
+          });
+        } catch (error) {
+          this.log.warn(`Failed to fetch ${url}: ${error}`);
+          return null;
+        }
+      };
+
+      const [cosmeticsResponse, reservedClanTagsResponse] = await Promise.all([
+        fetchWithTimeout(this.cosmeticsEndpoint),
+        fetchWithTimeout(this.reservedClanTagsEndpoint),
+      ]);
+
+      if (!cosmeticsResponse || !cosmeticsResponse.ok) {
+        throw new Error(
+          `Cosmetics HTTP error! status: ${cosmeticsResponse?.status ?? "network error"}`,
+        );
       }
 
-      const cosmeticsData = await response.json();
+      const cosmeticsData = await cosmeticsResponse.json();
       const result = CosmeticsSchema.safeParse(cosmeticsData);
 
       if (!result.success) {
         throw new Error(`Invalid cosmetics data: ${result.error.message}`);
       }
 
+      // Reserved clan tags are critical: a missing or malformed list would
+      // make every non-member tag look fictional and let impersonation
+      // through. Throw so the previous (good) checker is retained instead.
+      if (!reservedClanTagsResponse || !reservedClanTagsResponse.ok) {
+        throw new Error(
+          `Reserved clan tags HTTP error! status: ${reservedClanTagsResponse?.status ?? "network error"}`,
+        );
+      }
+      const reservedClanTagsData = await reservedClanTagsResponse.json();
+      const reservedClanTagsResult =
+        ReservedClanTagsResponseSchema.safeParse(reservedClanTagsData);
+      if (!reservedClanTagsResult.success) {
+        throw new Error(
+          `Invalid reserved clan tags data: ${reservedClanTagsResult.error.message}`,
+        );
+      }
+      const reservedClanTags = new Set(
+        reservedClanTagsResult.data.map((tag) => tag.toUpperCase()),
+      );
+
       this.privilegeChecker = new PrivilegeCheckerImpl(
         result.data,
         base64url.decode,
+        reservedClanTags,
       );
-      this.log.info("Privilege checker loaded successfully");
+      this.log.info(
+        `Privilege checker loaded successfully (${reservedClanTags.size} reserved clan tags)`,
+      );
     } catch (error) {
-      this.log.error(`Failed to fetch cosmetics from ${this.endpoint}:`, error);
+      this.log.error(`Failed to load privilege checker:`, error);
       throw error;
     }
   }

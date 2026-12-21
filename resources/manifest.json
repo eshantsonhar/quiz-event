@@ -18,8 +18,8 @@
   "display": "standalone",
   "dir": "auto",
   "lang": "en",
-  "name": "FrontWars.io",
-  "short_name": "FrontWars",
+  "name": "OpenFront.io",
+  "short_name": "OpenFront",
   "start_url": "/",
   "id": "/"
 }

@@ -1,25 +1,61 @@
-/* eslint-disable max-lines */
+import { z } from "zod";
+import { PseudoRandom } from "../PseudoRandom";
+import { ClientID } from "../Schemas";
 import {
-  AllPlayers,
+  newPlayerInfo,
+  playerInfoData,
+  PlayerInfoSchema,
+  UnitTypeSchema,
+} from "../snapshot/CommonSchemas";
+import type {
+  SnapshotReader,
+  SnapshotWriter,
+} from "../snapshot/SnapshotContext";
+import {
+  snapshotType,
+  zInt,
+  zNum,
+  zPlayerRef,
+  zRandom,
+  zRef,
+  zTile,
+  zTiles,
+} from "../snapshot/SnapshotType";
+import {
+  assertNever,
+  findClosestBy,
+  minInt,
+  simpleHash,
+  toInt,
+  within,
+} from "../Util";
+import { AttackImpl } from "./AttackImpl";
+import {
   Alliance,
+  AllianceInfo,
   AllianceRequest,
+  AllPlayers,
   Attack,
   BuildableUnit,
   Cell,
   ColoredTeams,
+  DisconnectSnapshot,
   Embargo,
   EmojiMessage,
   GameMode,
   GameType,
   Gold,
-  MessageType,
+  MAX_UPGRADE_AMOUNT,
   MutableAlliance,
   Player,
+  PlayerBuildable,
+  PlayerBuildableUnitType,
   PlayerID,
   PlayerInfo,
   PlayerProfile,
   PlayerType,
   Relation,
+  Structures,
   Team,
   TerraNullius,
   Tick,
@@ -27,37 +63,38 @@ import {
   UnitParams,
   UnitType,
 } from "./Game";
+import { GameImpl } from "./GameImpl";
+import { andFN, manhattanDistFN, TileRef } from "./GameMap";
 import {
   AllianceView,
   AttackUpdate,
   GameUpdateType,
   PlayerUpdate,
 } from "./GameUpdates";
-import { TileRef, andFN, manhattanDistFN } from "./GameMap";
 import {
-  assertNever,
-  distSortUnit,
-  minInt,
-  simpleHash,
-  toInt,
-  within,
-} from "../Util";
+  ATTACK_DELTA_INCOMING,
+  ATTACK_DELTA_OUTGOING,
+  diffPlayerUpdate,
+  packAttackTroopDeltas,
+} from "./GameUpdateUtils";
+import { ReadonlyTileSet, TileSet } from "./TileSet";
+import {
+  bumpTraversalGeneration,
+  tileTraversalScratch,
+} from "./TileTraversalScratch";
 import {
   bestShoreDeploymentSource,
   canBuildTransportShip,
 } from "./TransportShipUtils";
-import { renderNumber, renderTroops } from "../../client/Utils";
-import { AttackImpl } from "./AttackImpl";
-import { ClientID } from "../Schemas";
-import { GameImpl } from "./GameImpl";
-import { PseudoRandom } from "../PseudoRandom";
 import { UnitImpl } from "./UnitImpl";
-import { sanitizeUsername } from "../validations/username";
 
-type Target = {
+// Rot re-stamps every second, so a little slack keeps the cue from strobing.
+const DECAY_CUE_GRACE_TICKS = 30;
+
+interface Target {
   tick: Tick;
   target: Player;
-};
+}
 
 class Donation {
   constructor(
@@ -66,119 +103,319 @@ class Donation {
   ) {}
 }
 
+// Shared singletons for empty collections in toFullUpdate. Sharing
+// references lets diffPlayerUpdate's `a === b` fast paths skip structural
+// comparison and avoids per-player-per-tick allocations. The arrays are
+// frozen so accidental in-worker mutation throws instead of silently
+// corrupting every player's updates; updates crossing to the main thread
+// are structured-cloned (clones are mutable). Sets cannot be frozen
+// (Set.add ignores freeze) — EMPTY_EMBARGOES must never be mutated.
+const EMPTY_NUMBER_ARRAY: number[] = [];
+const EMPTY_STRING_ARRAY: string[] = [];
+const EMPTY_ATTACK_UPDATES: AttackUpdate[] = [];
+const EMPTY_ALLIANCE_VIEWS: AllianceView[] = [];
+const EMPTY_EMOJIS: EmojiMessage[] = [];
+const EMPTY_EMBARGOES = new Set<string>();
+// Reusable buffers for hot loops. The simulation is single-threaded and these
+// are fully consumed before any re-entrant call, so sharing is safe.
+const NEIGHBOR_SCRATCH: TileRef[] = [0, 0, 0, 0];
+const UNITS_SCRATCH: Unit[] = [];
+const TYPE_SET_SCRATCH = new Set<UnitType>();
+// N, S, W, E — the sampling directions used by shoreReachableNeighbors().
+const SHORE_DIRECTIONS_DX = [0, 0, -1, 1];
+const SHORE_DIRECTIONS_DY = [-1, 1, 0, 0];
+Object.freeze(EMPTY_NUMBER_ARRAY);
+Object.freeze(EMPTY_STRING_ARRAY);
+Object.freeze(EMPTY_ATTACK_UPDATES);
+Object.freeze(EMPTY_ALLIANCE_VIEWS);
+Object.freeze(EMPTY_EMOJIS);
+
 export class PlayerImpl implements Player {
-  public _lastTileChange = 0;
+  public _lastTileChange: number = 0;
+  // Bumped on every ownership change of one of this player's tiles (several
+  // can happen within one tick, so the tick alone is not a cache key).
+  public _tileChangeVersion: number = 0;
   public _pseudo_random: PseudoRandom;
 
   private _gold: bigint;
   private _troops: bigint;
 
+  /** Cumulative ship-trade revenue (arrival credit for src + dst port owners). */
+  private _tradeGold: bigint = 0n;
+  /** Cumulative train revenue: own trains + others' trains stopping at own stations. */
+  private _trainGold: bigint = 0n;
+  /** Cumulative piracy revenue: payouts for captured trade ships. */
+  private _piracyGold: bigint = 0n;
+  /** Cumulative gold received from all sources (incremented in addGold). */
+  private _goldEarned: bigint = 0n;
+
   markedTraitorTick = -1;
+  markedDoomsdayClockTick = -1;
+  /** Tick territory rot last took land from this player (-1 = never). */
+  private rottedAtTick = -1;
+  private _betrayalCount: number = 0;
 
-  private readonly embargoes = new Map<PlayerID, Embargo>();
+  private embargoes = new Map<PlayerID, Embargo>();
 
-  public _borderTiles: Set<TileRef> = new Set();
+  public _borderTiles = new TileSet();
 
   public _units: Unit[] = [];
-  public _tiles: Set<TileRef> = new Set();
-
-  private readonly _name: string;
-  private readonly _displayName: string;
+  /** Bumped on every change that can alter a per-type answer over _units: add, remove, ownership
+   *  transfer, level-up, construction toggle (see UnitImpl). Keys the three memos below. */
+  public _myUnitsVersion = 0;
+  private myUnitsMemo = new Map<UnitType, { version: number; list: Unit[] }>();
+  private myUnitCountMemo = new Map<
+    UnitType,
+    { version: number; count: number }
+  >();
+  private myUnitsOwnedMemo = new Map<
+    UnitType,
+    { version: number; owned: number }
+  >();
+  public _tiles = new TileSet();
 
   public pastOutgoingAllianceRequests: AllianceRequest[] = [];
-  private readonly _expiredAlliances: Alliance[] = [];
+  private _expiredAlliances: Alliance[] = [];
 
-  private readonly targets_: Target[] = [];
+  private targets_: Target[] = [];
 
-  private readonly outgoingEmojis_: EmojiMessage[] = [];
+  private outgoingEmojis_: EmojiMessage[] = [];
+  private outgoingQuickChats_ = new Map<number, Tick>();
 
-  private readonly sentDonations: Donation[] = [];
+  private sentDonations: Donation[] = [];
 
-  private readonly relations = new Map<Player, number>();
+  private relations = new Map<Player, number>();
 
   private lastDeleteUnitTick: Tick = -1;
+  private lastEmbargoAllTick: Tick = -1;
 
   public _incomingAttacks: Attack[] = [];
   public _outgoingAttacks: Attack[] = [];
   public _outgoingLandAttacks: Attack[] = [];
 
-  private _hasSpawned = false;
+  public _alliances: MutableAlliance[] = [];
+
+  private _spawnTile: TileRef | undefined;
   private _isDisconnected = false;
+  private _disconnectSnapshot: DisconnectSnapshot | null = null;
+
+  /**
+   * Last PlayerUpdate emitted for this player on the worker→main channel.
+   * Used by GameImpl's tick loop to compute field-level diffs. Undefined on
+   * first emission (full snapshot sent).
+   */
+  public lastSentUpdate: PlayerUpdate | undefined;
 
   constructor(
-    private readonly mg: GameImpl,
-    private readonly _smallID: number,
-    private readonly playerInfo: PlayerInfo,
+    private mg: GameImpl,
+    private _smallID: number,
+    private playerInfo: PlayerInfo,
     startTroops: number,
-    private readonly _team: Team | null,
+    private _team: Team | null,
   ) {
-    this._name = sanitizeUsername(playerInfo.name);
     this._troops = toInt(startTroops);
-    this._gold = 0n;
-    this._displayName = this._name;
+    this._gold = mg.config().startingGold(playerInfo);
     this._pseudo_random = new PseudoRandom(simpleHash(this.playerInfo.id));
   }
 
-  largestClusterBoundingBox: { min: Cell; max: Cell } | null = null;
+  largestClusterBoundingBox: { min: Cell; max: Cell } | null;
 
-  toUpdate(): PlayerUpdate {
-    const outgoingAllianceRequests = this.outgoingAllianceRequests().map((ar) =>
-      ar.recipient().id(),
-    );
-    const stats = this.mg.stats().getPlayerStats(this);
+  /**
+   * Build a PlayerUpdate for the worker→main wire.
+   *
+   * The first call for a player returns the full snapshot. Subsequent calls
+   * return only fields that changed since the previous call (a partial
+   * `{ type, id, ...changedFields }`), or `null` if nothing changed.
+   *
+   * tilesOwned / gold / troops / goldEarned are excluded from partial
+   * updates (they churn for nearly every alive player every tick): when any
+   * of them changed, a `[smallID, tilesOwned, gold, troops, goldEarned]`
+   * quint is pushed to `statsOut` instead, which GameImpl drains into the
+   * transferable `packedPlayerUpdates` buffer. Attack troop counts likewise
+   * go to `attackTroopsOut` as `[smallID, direction, index, troops]` quads
+   * (→ `packedAttackUpdates`) instead of re-sending whole attack arrays.
+   *
+   * `lastSentUpdate` is updated to the full snapshot on every call.
+   */
+  toUpdate(
+    statsOut?: number[],
+    attackTroopsOut?: number[],
+  ): PlayerUpdate | null {
+    const full = this.toFullUpdate();
+    const prev = this.lastSentUpdate;
+    this.lastSentUpdate = full;
+    if (prev === undefined) return full;
+    if (
+      statsOut !== undefined &&
+      (prev.tilesOwned !== full.tilesOwned ||
+        prev.gold !== full.gold ||
+        prev.troops !== full.troops ||
+        prev.goldEarned !== full.goldEarned)
+    ) {
+      // goldEarned gets its own comparison: it can change even when gold
+      // nets back to its previous value within one tick (addGold followed
+      // by removeGold), and the quint must still flush then.
+      statsOut.push(
+        full.smallID!,
+        full.tilesOwned!,
+        Number(full.gold),
+        full.troops!,
+        Number(full.goldEarned),
+      );
+    }
+    if (attackTroopsOut !== undefined) {
+      packAttackTroopDeltas(
+        prev.outgoingAttacks,
+        full.outgoingAttacks,
+        full.smallID!,
+        ATTACK_DELTA_OUTGOING,
+        attackTroopsOut,
+      );
+      packAttackTroopDeltas(
+        prev.incomingAttacks,
+        full.incomingAttacks,
+        full.smallID!,
+        ATTACK_DELTA_INCOMING,
+        attackTroopsOut,
+      );
+    }
+    return diffPlayerUpdate(prev, full);
+  }
 
-    /* eslint-disable sort-keys */
-    return {
-      type: GameUpdateType.Player,
-      clientID: this.clientID(),
-      name: this.name(),
-      displayName: this.displayName(),
-      id: this.id(),
-      team: this.team() ?? undefined,
-      smallID: this.smallID(),
-      playerType: this.type(),
-      isAlive: this.isAlive(),
-      isDisconnected: this.isDisconnected(),
-      tilesOwned: this.numTilesOwned(),
-      gold: this._gold,
-      troops: this.troops(),
-      allies: this.alliances().map((a) => a.other(this).smallID()),
-      embargoes: new Set([...this.embargoes.keys()].map((p) => p.toString())),
-      isTraitor: this.isTraitor(),
-      targets: this.targets().map((p) => p.smallID()),
-      outgoingEmojis: this.outgoingEmojis(),
-      outgoingAttacks: this._outgoingAttacks.map((a) => {
-        return {
-          attackerID: a.attacker().smallID(),
-          targetID: a.target().smallID(),
-          troops: a.troops(),
-          id: a.id(),
-          retreating: a.retreating(),
-        } satisfies AttackUpdate;
-      }),
-      incomingAttacks: this._incomingAttacks.map((a) => {
-        return {
-          attackerID: a.attacker().smallID(),
-          targetID: a.target().smallID(),
-          troops: a.troops(),
-          id: a.id(),
-          retreating: a.retreating(),
-        } satisfies AttackUpdate;
-      }),
-      outgoingAllianceRequests,
-      alliances: this.alliances().map(
+  private toFullUpdate(): PlayerUpdate {
+    // Empty collections reuse shared singletons (EMPTY_*) so
+    // diffPlayerUpdate's reference fast paths hit and nothing is allocated.
+    // This runs for every player every tick; most collections are empty for
+    // most players. The singletons are never mutated — updates are
+    // structured-cloned before leaving the worker.
+    let outgoingAllianceRequests = EMPTY_STRING_ARRAY;
+    for (const ar of this.mg.allianceRequests) {
+      if (ar.requestor() === this) {
+        if (outgoingAllianceRequests === EMPTY_STRING_ARRAY) {
+          outgoingAllianceRequests = [];
+        }
+        outgoingAllianceRequests.push(ar.recipient().id());
+      }
+    }
+
+    const alliances = this.alliances();
+    let allies = EMPTY_NUMBER_ARRAY;
+    let allianceViews = EMPTY_ALLIANCE_VIEWS;
+    if (alliances.length > 0) {
+      allies = alliances.map((a) => a.other(this).smallID());
+      const extensionCutoff =
+        this.mg.ticks() + this.mg.config().allianceExtensionPromptOffset();
+      allianceViews = alliances.map(
         (a) =>
           ({
             id: a.id(),
             other: a.other(this).id(),
             createdAt: a.createdAt(),
             expiresAt: a.expiresAt(),
+            hasExtensionRequest: a.expiresAt() <= extensionCutoff,
           }) satisfies AllianceView,
-      ),
+      );
+    }
+
+    let embargoes = EMPTY_EMBARGOES;
+    if (this.embargoes.size > 0) {
+      embargoes = new Set<string>();
+      for (const id of this.embargoes.keys()) {
+        embargoes.add(id.toString());
+      }
+    }
+
+    let targets = EMPTY_NUMBER_ARRAY;
+    if (this.targets_.length > 0) {
+      const t = this.targets();
+      if (t.length > 0) {
+        targets = t.map((p) => p.smallID());
+      }
+    }
+
+    let outgoingEmojis = EMPTY_EMOJIS;
+    if (this.outgoingEmojis_.length > 0) {
+      const e = this.outgoingEmojis();
+      if (e.length > 0) {
+        outgoingEmojis = e;
+      }
+    }
+
+    const outgoingAttacks =
+      this._outgoingAttacks.length === 0
+        ? EMPTY_ATTACK_UPDATES
+        : this._outgoingAttacks.map((a) => {
+            return {
+              attackerID: a.attacker().smallID(),
+              targetID: a.target().smallID(),
+              troops: a.troops(),
+              id: a.id(),
+              retreating: a.retreating(),
+            } satisfies AttackUpdate;
+          });
+
+    let incomingAttacks = EMPTY_ATTACK_UPDATES;
+    if (this._incomingAttacks.length > 0) {
+      const incoming = this.incomingAttacks();
+      if (incoming.length > 0) {
+        incomingAttacks = incoming.map((a) => {
+          return {
+            attackerID: a.attacker().smallID(),
+            targetID: a.target().smallID(),
+            troops: a.troops(),
+            id: a.id(),
+            retreating: a.retreating(),
+          } satisfies AttackUpdate;
+        });
+      }
+    }
+
+    // OFM live standings: elimination info is stored on the player's stats
+    // (set live in the sim via mg.stats()), surfaced here so it rides the live
+    // PlayerUpdate every tick rather than only appearing in the game-end record.
+    const deathStats = this.mg.stats().getPlayerStats(this);
+
+    return {
+      type: GameUpdateType.Player,
+      clientID: this.clientID(),
+      name: this.name(),
+      displayName: this.displayName(),
+      clanTag: this.clanTag(),
+      nationFlag: this.nationFlag(),
+      id: this.id(),
+      team: this.team() ?? undefined,
+      smallID: this.smallID(),
+      playerType: this.type(),
+      isAlive: this.isAlive(),
+      isDisconnected: this.isDisconnected(),
+      killedBy: deathStats?.killedBy ?? null,
+      deathPosition: deathStats?.deathPosition ?? null,
+      tilesOwned: this.numTilesOwned(),
+      gold: this._gold,
+      tradeGold: this._tradeGold,
+      trainGold: this._trainGold,
+      piracyGold: this._piracyGold,
+      goldEarned: this._goldEarned,
+      troops: this.troops(),
+      allies: allies,
+      embargoes: embargoes,
+      isTraitor: this.isTraitor(),
+      traitorRemainingTicks: this.getTraitorRemainingTicks(),
+      inDoomsdayClock: this.inDoomsdayClock(),
+      isDecaying: this.isDecaying(),
+      markedDoomsdayClockTick: this.markedDoomsdayClockTick,
+      targets: targets,
+      outgoingEmojis: outgoingEmojis,
+      outgoingAttacks: outgoingAttacks,
+      incomingAttacks: incomingAttacks,
+      outgoingAllianceRequests: outgoingAllianceRequests,
+      alliances: allianceViews,
       hasSpawned: this.hasSpawned(),
-      betrayals: stats?.betrayals,
+      spawnTile: this._spawnTile,
+      betrayals: this._betrayalCount,
+      lastDeleteUnitTick: this.lastDeleteUnitTick,
+      isLobbyCreator: this.isLobbyCreator(),
     };
-    /* eslint-enable sort-keys */
   }
 
   smallID(): number {
@@ -186,12 +423,17 @@ export class PlayerImpl implements Player {
   }
 
   name(): string {
-    return this._name;
+    return this.playerInfo.name;
   }
   displayName(): string {
-    return this._displayName;
+    return this.playerInfo.displayName;
   }
-
+  clanTag(): string | null {
+    return this.playerInfo.clanTag;
+  }
+  nationFlag(): string | null {
+    return this.playerInfo.nationFlag;
+  }
   clientID(): ClientID | null {
     return this.playerInfo.clientID;
   }
@@ -204,16 +446,66 @@ export class PlayerImpl implements Player {
     return this.playerInfo.playerType;
   }
 
-  clan(): string | null {
-    return this.playerInfo.clan;
-  }
-
-  units(...types: UnitType[]): Unit[] {
-    if (types.length === 0) {
+  units(): Unit[];
+  units(types: readonly UnitType[]): Unit[];
+  units(type: UnitType, type2?: UnitType, type3?: UnitType): Unit[];
+  units(
+    first?: UnitType | readonly UnitType[],
+    second?: UnitType,
+    third?: UnitType,
+  ): Unit[] {
+    if (first === undefined) {
       return this._units;
     }
-    const ts = new Set(types);
-    return this._units.filter((u) => ts.has(u.type()));
+
+    // Hot path. Matches are gathered into a reusable scratch buffer and
+    // copied out with an exact-size slice, so each call allocates exactly
+    // one right-sized result array. Fixed-arity parameters (rather than a
+    // rest parameter) avoid allocating an argument array per call.
+    const scratch = UNITS_SCRATCH;
+    let n = 0;
+
+    if (Array.isArray(first)) {
+      const types = first as readonly UnitType[];
+      if (types.length === 0) {
+        return this._units;
+      }
+      const ts = TYPE_SET_SCRATCH;
+      ts.clear();
+      for (const t of types) {
+        ts.add(t);
+      }
+      for (const u of this._units) {
+        if (ts.has(u.type())) scratch[n++] = u;
+      }
+    } else if (second === undefined) {
+      // Single-type queries repeat heavily (warship heal, nation ship tracking,
+      // troop caps): memoised on the per-player units version; hits hand out a copy.
+      const memo = this.myUnitsMemo.get(first as UnitType);
+      if (memo !== undefined && memo.version === this._myUnitsVersion) {
+        return memo.list.slice();
+      }
+      for (const u of this._units) {
+        if (u.type() === first) scratch[n++] = u;
+      }
+      const list = scratch.slice(0, n);
+      this.myUnitsMemo.set(first as UnitType, {
+        version: this._myUnitsVersion,
+        list,
+      });
+      return list.slice();
+    } else if (third === undefined) {
+      for (const u of this._units) {
+        const t = u.type();
+        if (t === first || t === second) scratch[n++] = u;
+      }
+    } else {
+      for (const u of this._units) {
+        const t = u.type();
+        if (t === first || t === second || t === third) scratch[n++] = u;
+      }
+    }
+    return scratch.slice(0, n);
   }
 
   private numUnitsConstructed: Partial<Record<UnitType, number>> = {};
@@ -225,82 +517,181 @@ export class PlayerImpl implements Player {
     }
   }
 
-  // Count of units built by the player, including construction
+  // Count of units built by the player, including those still under
+  // construction. recordUnitConstructed() is called in buildUnit() the moment a
+  // unit is created (while still under construction), so numUnitsConstructed
+  // already accounts for in-progress builds — don't re-count them.
   unitsConstructed(type: UnitType): number {
-    const built = this.numUnitsConstructed[type] ?? 0;
-    let constructing = 0;
-    for (const unit of this._units) {
-      if (unit.type() !== UnitType.Construction) continue;
-      if (unit.constructionType() !== type) continue;
-      constructing++;
-    }
-    const total = constructing + built;
-    return total;
+    return this.numUnitsConstructed[type] ?? 0;
   }
 
   // Count of units owned by the player, not including construction
   unitCount(type: UnitType): number {
+    // Every train station asked for the owner's factory count every tick — a walk
+    // over the whole unit list per station (~2 % of a long headless game).
+    const memo = this.myUnitCountMemo.get(type);
+    if (memo !== undefined && memo.version === this._myUnitsVersion) {
+      return memo.count;
+    }
     let total = 0;
     for (const unit of this._units) {
       if (unit.type() === type) {
         total += unit.level();
       }
     }
+    this.myUnitCountMemo.set(type, {
+      version: this._myUnitsVersion,
+      count: total,
+    });
     return total;
   }
 
   // Count of units owned by the player, including construction
   unitsOwned(type: UnitType): number {
+    const memo = this.myUnitsOwnedMemo.get(type);
+    if (memo !== undefined && memo.version === this._myUnitsVersion) {
+      return memo.owned;
+    }
     let total = 0;
     for (const unit of this._units) {
       if (unit.type() === type) {
-        total += unit.level();
-        continue;
+        if (unit.isUnderConstruction()) {
+          total++;
+        } else {
+          total += unit.level();
+        }
       }
-      if (unit.type() !== UnitType.Construction) continue;
-      if (unit.constructionType() !== type) continue;
-      total++;
     }
+    this.myUnitsOwnedMemo.set(type, {
+      version: this._myUnitsVersion,
+      owned: total,
+    });
     return total;
   }
 
   sharesBorderWith(other: Player | TerraNullius): boolean {
+    const map = this.mg.map();
+    const otherID = other.smallID();
+    const nbuf = NEIGHBOR_SCRATCH;
     for (const border of this._borderTiles) {
-      for (const neighbor of this.mg.map().neighbors(border)) {
-        if (this.mg.map().ownerID(neighbor) === other.smallID()) {
+      const n = map.neighbors4(border, nbuf);
+      for (let i = 0; i < n; i++) {
+        if (map.ownerID(nbuf[i]) === otherID) {
           return true;
         }
       }
     }
     return false;
   }
+
   numTilesOwned(): number {
     return this._tiles.size;
   }
 
-  tiles(): ReadonlySet<TileRef> {
-    return new Set(this._tiles.values());
+  tiles(): ReadonlyTileSet {
+    return this._tiles;
   }
 
-  borderTiles(): ReadonlySet<TileRef> {
+  borderTiles(): ReadonlyTileSet {
     return this._borderTiles;
   }
 
-  neighbors(): (Player | TerraNullius)[] {
+  private nearbyMemo: {
+    version: number;
+    waterVersion: number;
+    result: (Player | TerraNullius)[];
+  } | null = null;
+
+  nearby(): (Player | TerraNullius)[] {
+    // Nation AI asks several times per tick (maybeAttack, attackBestTarget,
+    // attackBots, ...) with no map change in between; the answer depends on
+    // tile ownership and fallout (covered by territoryVersion) and on the
+    // land/water/shoreline terrain. Live nuke floods mutate the latter through
+    // WaterManager on the raw GameMap — bypassing GameImpl's bump — so the
+    // map's waterVersion() is a second key, which every conversion advances.
+    const version = this.mg.territoryVersion();
+    const waterVersion = this.mg.map().waterVersion();
+    if (
+      this.nearbyMemo !== null &&
+      this.nearbyMemo.version === version &&
+      this.nearbyMemo.waterVersion === waterVersion
+    ) {
+      return this.nearbyMemo.result.slice();
+    }
+    const result = this.computeNearby();
+    this.nearbyMemo = { version, waterVersion, result };
+    return result.slice();
+  }
+
+  private computeNearby(): (Player | TerraNullius)[] {
     const ns: Set<Player | TerraNullius> = new Set();
+    const map = this.mg.map();
+    const smallID = this.smallID();
+    const visit = (neighbor: TileRef) => {
+      if (map.isLand(neighbor) && !map.isImpassable(neighbor)) {
+        if (!map.hasOwner(neighbor) && map.hasFallout(neighbor)) {
+          return;
+        }
+        const owner = map.ownerID(neighbor);
+        if (owner !== smallID) {
+          ns.add(
+            this.mg.playerBySmallID(owner) satisfies Player | TerraNullius,
+          );
+        }
+      }
+    };
     for (const border of this.borderTiles()) {
-      for (const neighbor of this.mg.map().neighbors(border)) {
-        if (this.mg.map().isLand(neighbor)) {
-          const owner = this.mg.map().ownerID(neighbor);
-          if (owner !== this.smallID()) {
-            ns.add(
-              this.mg.playerBySmallID(owner) satisfies Player | TerraNullius,
-            );
-          }
+      map.forEachNeighbor(border, visit);
+    }
+    for (const n of this.shoreReachableNeighbors()) {
+      ns.add(n);
+    }
+    return Array.from(ns);
+  }
+
+  // Samples every 10th border tile for shore tiles, checks the tile 5 steps
+  // away in each cardinal direction that immediately enters water, to detect
+  // players separated by a small river (up to 4 water tiles wide)
+  private shoreReachableNeighbors(): Set<Player | TerraNullius> {
+    const ns: Set<Player | TerraNullius> = new Set();
+    const map = this.mg.map();
+
+    let shoreIdx = 0;
+    for (const border of this.borderTiles()) {
+      if (!map.isShore(border)) continue;
+      // Visit every 10th shore tile.
+      if (shoreIdx++ % 10 !== 0) continue;
+
+      const bx = map.x(border);
+      const by = map.y(border);
+
+      for (let d = 0; d < 4; d++) {
+        const dx = SHORE_DIRECTIONS_DX[d];
+        const dy = SHORE_DIRECTIONS_DY[d];
+        // Only follow directions that immediately enter water; land-adjacent
+        // directions are already covered by the direct neighbors() loop.
+        const x1 = bx + dx;
+        const y1 = by + dy;
+        if (!map.isValidCoord(x1, y1) || !map.isWater(map.ref(x1, y1)))
+          continue;
+
+        const nx = bx + dx * 5;
+        const ny = by + dy * 5;
+        if (!map.isValidCoord(nx, ny)) continue;
+        const tile = map.ref(nx, ny);
+        if (!map.isLand(tile)) continue;
+        if (map.isImpassable(tile)) continue;
+        if (!map.hasOwner(tile) && map.hasFallout(tile)) continue;
+        const owner = map.ownerID(tile);
+        if (owner !== this.smallID()) {
+          ns.add(
+            this.mg.playerBySmallID(owner) satisfies Player | TerraNullius,
+          );
         }
       }
     }
-    return Array.from(ns);
+
+    return ns;
   }
 
   isPlayer(): this is Player {
@@ -313,40 +704,49 @@ export class PlayerImpl implements Player {
     this.mg.conquer(this, tile);
   }
   orderRetreat(id: string) {
-    const attack = this._outgoingAttacks.filter((attack) => attack.id() === id);
-    if (!attack || !attack[0]) {
+    const attack = this._outgoingAttacks.find((attack) => attack.id() === id);
+    if (!attack) {
       console.warn(`Didn't find outgoing attack with id ${id}`);
       return;
     }
-    attack[0].orderRetreat();
+    attack.orderRetreat();
   }
   executeRetreat(id: string): void {
-    const attack = this._outgoingAttacks.filter((attack) => attack.id() === id);
+    const attack = this._outgoingAttacks.find((attack) => attack.id() === id);
     // Execution is delayed so it's not an error that the attack does not exist.
-    if (!attack || !attack[0]) {
+    if (!attack) {
       return;
     }
-    attack[0].executeRetreat();
+    attack.executeRetreat();
   }
   relinquish(tile: TileRef) {
     if (this.mg.owner(tile) !== this) {
-      throw new Error("Cannot relinquish tile not owned by this player");
+      throw new Error(`Cannot relinquish tile not owned by this player`);
     }
     this.mg.relinquish(tile);
   }
   info(): PlayerInfo {
     return this.playerInfo;
   }
+
+  isLobbyCreator(): boolean {
+    return this.playerInfo.isLobbyCreator;
+  }
+
   isAlive(): boolean {
     return this._tiles.size > 0;
   }
 
   hasSpawned(): boolean {
-    return this._hasSpawned;
+    return this._spawnTile !== undefined;
   }
 
-  setHasSpawned(hasSpawned: boolean): void {
-    this._hasSpawned = hasSpawned;
+  setSpawnTile(spawnTile: TileRef): void {
+    this._spawnTile = spawnTile;
+  }
+
+  spawnTile(): TileRef | undefined {
+    return this._spawnTile;
   }
 
   incomingAllianceRequests(): AllianceRequest[] {
@@ -358,9 +758,7 @@ export class PlayerImpl implements Player {
   }
 
   alliances(): MutableAlliance[] {
-    return this.mg.alliances_.filter(
-      (a) => a.requestor() === this || a.recipient() === this,
-    );
+    return this._alliances;
   }
 
   expiredAlliances(): Alliance[] {
@@ -389,8 +787,42 @@ export class PlayerImpl implements Player {
     );
   }
 
+  allianceInfo(other: Player): AllianceInfo | null {
+    const alliance = this.allianceWith(other);
+    if (!alliance) {
+      return null;
+    }
+    const inExtensionWindow =
+      alliance.expiresAt() <=
+      this.mg.ticks() + this.mg.config().allianceExtensionPromptOffset();
+    const canExtend =
+      !this.isDisconnected() &&
+      !other.isDisconnected() &&
+      this.isAlive() &&
+      other.isAlive() &&
+      inExtensionWindow &&
+      !alliance.agreedToExtend(this);
+    return {
+      expiresAt: alliance.expiresAt(),
+      inExtensionWindow,
+      myPlayerAgreedToExtend: alliance.agreedToExtend(this),
+      otherAgreedToExtend: alliance.agreedToExtend(other),
+      canExtend,
+    };
+  }
+
   canSendAllianceRequest(other: Player): boolean {
+    if (this.mg.config().disableAlliances()) {
+      return false;
+    }
     if (other === this) {
+      return false;
+    }
+    if (this.isDisconnected() || other.isDisconnected()) {
+      // Disconnected players are marked as not-friendly even if they are allies,
+      // so we need to return early if either player is disconnected.
+      // Otherwise we could end up sending an alliance request to someone
+      // we are already allied with.
       return false;
     }
     if (this.isFriendly(other) || !this.isAlive()) {
@@ -403,6 +835,14 @@ export class PlayerImpl implements Player {
 
     if (hasPending) {
       return false;
+    }
+
+    const hasIncoming = this.incomingAllianceRequests().some(
+      (ar) => ar.requestor() === other,
+    );
+
+    if (hasIncoming) {
+      return true;
     }
 
     const recent = this.pastOutgoingAllianceRequests
@@ -418,28 +858,79 @@ export class PlayerImpl implements Player {
     return delta >= this.mg.config().allianceRequestCooldown();
   }
 
-  breakAlliance(alliance: Alliance): void {
+  breakAlliance(alliance: MutableAlliance): void {
     this.mg.breakAlliance(this, alliance);
   }
 
+  removeAllAlliances(): void {
+    this.mg.removeAlliancesByPlayerSilently(this);
+  }
+
   isTraitor(): boolean {
-    return (
-      this.markedTraitorTick >= 0 &&
-      this.mg.ticks() - this.markedTraitorTick <
-        this.mg.config().traitorDuration()
-    );
+    return this.getTraitorRemainingTicks() > 0;
+  }
+
+  getTraitorRemainingTicks(): number {
+    if (this.markedTraitorTick < 0) return 0;
+    const elapsed = this.mg.ticks() - this.markedTraitorTick;
+    const duration = this.mg.config().traitorDuration();
+    const remaining = duration - elapsed;
+    return remaining > 0 ? remaining : 0;
   }
 
   markTraitor(): void {
     this.markedTraitorTick = this.mg.ticks();
+    this._betrayalCount++; // Keep count for Nations too
 
-    // Record stats
+    // Record stats (only for real Humans)
     this.mg.stats().betray(this);
+  }
+
+  // A dead player is never "in doomsday clock": nothing clears the mark on death
+  // (the execution only processes alive contenders), so gate on isAlive() to
+  // avoid a stuck skull/panel and per-tick update churn for eliminated players.
+  inDoomsdayClock(): boolean {
+    return this.isAlive() && this.markedDoomsdayClockTick >= 0;
+  }
+
+  // Ticks spent continuously below the doomsday-clock bar (0 when not marked or dead).
+  doomsdayClockTicks(): number {
+    return this.inDoomsdayClock()
+      ? this.mg.ticks() - this.markedDoomsdayClockTick
+      : 0;
+  }
+
+  enterDoomsdayClock(): void {
+    if (this.markedDoomsdayClockTick < 0) {
+      this.markedDoomsdayClockTick = this.mg.ticks();
+    }
+  }
+
+  clearDoomsdayClock(): void {
+    this.markedDoomsdayClockTick = -1;
+    this.rottedAtTick = -1;
+  }
+
+  markRotted(): void {
+    this.rottedAtTick = this.mg.ticks();
+  }
+
+  // Territory actively rotting. Stamped by the execution rather than derived from
+  // troops vs the floor: that is a knife-edge equality (the drain lands exactly ON
+  // the floor) and the floor moves as rot shrinks the cap, so a client-side copy
+  // flickers.
+  isDecaying(): boolean {
+    if (!this.inDoomsdayClock() || this.rottedAtTick < 0) return false;
+    return this.mg.ticks() - this.rottedAtTick <= DECAY_CUE_GRACE_TICKS;
+  }
+
+  betrayals(): number {
+    return this._betrayalCount;
   }
 
   createAllianceRequest(recipient: Player): AllianceRequest | null {
     if (this.isAlliedWith(recipient)) {
-      throw new Error("cannot create alliance request, already allies");
+      throw new Error(`cannot create alliance request, already allies`);
     }
     return this.mg.createAllianceRequest(this, recipient satisfies Player);
   }
@@ -467,6 +958,7 @@ export class PlayerImpl implements Player {
 
   allRelationsSorted(): { player: Player; relation: Relation }[] {
     return Array.from(this.relations, ([k, v]) => ({ player: k, relation: v }))
+      .filter((r) => r.player.isAlive())
       .sort((a, b) => a.relation - b.relation)
       .map((r) => ({
         player: r.player,
@@ -511,7 +1003,6 @@ export class PlayerImpl implements Player {
   }
 
   target(other: Player): void {
-    // eslint-disable-next-line sort-keys
     this.targets_.push({ tick: this.mg.ticks(), target: other });
     this.mg.target(this, other);
   }
@@ -537,10 +1028,10 @@ export class PlayerImpl implements Player {
       throw Error(`Cannot send emoji to oneself: ${this}`);
     }
     const msg: EmojiMessage = {
-      createdAt: this.mg.ticks(),
       message: emoji,
-      recipientID: recipient === AllPlayers ? recipient : recipient.smallID(),
       senderID: this.smallID(),
+      recipientID: recipient === AllPlayers ? recipient : recipient.smallID(),
+      createdAt: this.mg.ticks(),
     };
     this.outgoingEmojis_.push(msg);
     this.mg.sendEmojiUpdate(msg);
@@ -576,18 +1067,36 @@ export class PlayerImpl implements Player {
     return true;
   }
 
+  canSendQuickChat(recipient: Player): boolean {
+    if (recipient === this) {
+      return false;
+    }
+    const lastSentAt = this.outgoingQuickChats_.get(recipient.smallID());
+    return (
+      lastSentAt === undefined ||
+      this.mg.ticks() - lastSentAt >= this.mg.config().quickChatCooldown()
+    );
+  }
+
+  recordQuickChat(recipient: Player): void {
+    this.outgoingQuickChats_.set(recipient.smallID(), this.mg.ticks());
+  }
+
   canDonateGold(recipient: Player): boolean {
-    if (!this.isFriendly(recipient)) {
+    if (recipient === this) {
+      return false;
+    }
+    if (
+      !this.isAlive() ||
+      !recipient.isAlive() ||
+      !this.isFriendly(recipient)
+    ) {
       return false;
     }
     if (
       recipient.type() === PlayerType.Human &&
-      this.mg.config().gameConfig().gameMode === GameMode.FFA &&
-      this.mg.config().gameConfig().gameType === GameType.Public
+      this.mg.config().donateGold() === false
     ) {
-      return false;
-    }
-    if (this.mg.config().donateGold() === false) {
       return false;
     }
     for (const donation of this.sentDonations) {
@@ -604,17 +1113,20 @@ export class PlayerImpl implements Player {
   }
 
   canDonateTroops(recipient: Player): boolean {
-    if (!this.isFriendly(recipient)) {
+    if (recipient === this) {
+      return false;
+    }
+    if (
+      !this.isAlive() ||
+      !recipient.isAlive() ||
+      !this.isFriendly(recipient)
+    ) {
       return false;
     }
     if (
       recipient.type() === PlayerType.Human &&
-      this.mg.config().gameConfig().gameMode === GameMode.FFA &&
-      this.mg.config().gameConfig().gameType === GameType.Public
+      this.mg.config().donateTroops() === false
     ) {
-      return false;
-    }
-    if (this.mg.config().donateTroops() === false) {
       return false;
     }
     for (const donation of this.sentDonations) {
@@ -631,43 +1143,48 @@ export class PlayerImpl implements Player {
   }
 
   donateTroops(recipient: Player, troops: number): boolean {
+    // Defense-in-depth: canDonateTroops already checks this, but guard here too
+    // to prevent self-donation if the method is called directly.
+    if (recipient === this) return false;
     if (troops <= 0) return false;
     const removed = this.removeTroops(troops);
     if (removed === 0) return false;
     recipient.addTroops(removed);
 
     this.sentDonations.push(new Donation(recipient, this.mg.ticks()));
-    this.mg.displayMessage(
-      `Sent ${renderTroops(troops)} troops to ${recipient.name()}`,
-      MessageType.SENT_TROOPS_TO_PLAYER,
-      this.id(),
-    );
-    this.mg.displayMessage(
-      `Received ${renderTroops(troops)} troops from ${this.name()}`,
-      MessageType.RECEIVED_TROOPS_FROM_PLAYER,
-      recipient.id(),
-    );
+    this.mg.addUpdate({
+      type: GameUpdateType.DonateEvent,
+      donationType: "troops",
+      senderId: this.id(),
+      recipientId: recipient.id(),
+      amount: BigInt(removed),
+    });
     return true;
   }
 
   donateGold(recipient: Player, gold: Gold): boolean {
+    // Defense-in-depth: canDonateGold already checks this, but guard here too
+    // to prevent self-donation if the method is called directly.
+    if (recipient === this) return false;
     if (gold <= 0n) return false;
     const removed = this.removeGold(gold);
     if (removed === 0n) return false;
+    // Must be read before addGold: the recipient's balance at this instant is
+    // the only chance to record how broke they were when the gold landed.
+    const recipientGoldBefore = recipient.gold();
     recipient.addGold(removed);
+    this.mg
+      .stats()
+      .goldDonationReceived(recipient, removed, recipientGoldBefore);
 
     this.sentDonations.push(new Donation(recipient, this.mg.ticks()));
-    this.mg.displayMessage(
-      `Sent ${renderNumber(gold)} gold to ${recipient.name()}`,
-      MessageType.SENT_GOLD_TO_PLAYER,
-      this.id(),
-    );
-    this.mg.displayMessage(
-      `Received ${renderNumber(gold)} gold from ${this.name()}`,
-      MessageType.RECEIVED_GOLD_FROM_PLAYER,
-      recipient.id(),
-      gold,
-    );
+    this.mg.addUpdate({
+      type: GameUpdateType.DonateEvent,
+      donationType: "gold",
+      senderId: this.id(),
+      recipientId: recipient.id(),
+      amount: removed,
+    });
     return true;
   }
 
@@ -680,6 +1197,28 @@ export class PlayerImpl implements Player {
 
   recordDeleteUnit(): void {
     this.lastDeleteUnitTick = this.mg.ticks();
+  }
+
+  canEmbargoAll(): boolean {
+    // Cooldown gate
+    if (
+      this.mg.ticks() - this.lastEmbargoAllTick <
+      this.mg.config().embargoAllCooldown()
+    ) {
+      return false;
+    }
+    // At least one eligible player exists
+    for (const p of this.mg.players()) {
+      if (p.id() === this.id()) continue;
+      if (p.type() === PlayerType.Bot) continue;
+      if (this.isOnSameTeam(p)) continue;
+      return true;
+    }
+    return false;
+  }
+
+  recordEmbargoAll(): void {
+    this.lastEmbargoAllTick = this.mg.ticks();
   }
 
   hasEmbargoAgainst(other: Player): boolean {
@@ -701,15 +1240,15 @@ export class PlayerImpl implements Player {
     if (embargo !== undefined && !embargo.isTemporary) return;
 
     this.mg.addUpdate({
-      embargoedID: other.smallID(),
+      type: GameUpdateType.EmbargoEvent,
       event: "start",
       playerID: this.smallID(),
-      type: GameUpdateType.EmbargoEvent,
+      embargoedID: other.smallID(),
     });
 
     this.embargoes.set(other.id(), {
       createdAt: this.mg.ticks(),
-      isTemporary,
+      isTemporary: isTemporary,
       target: other,
     });
   }
@@ -717,10 +1256,10 @@ export class PlayerImpl implements Player {
   stopEmbargo(other: Player): void {
     this.embargoes.delete(other.id());
     this.mg.addUpdate({
-      embargoedID: other.smallID(),
+      type: GameUpdateType.EmbargoEvent,
       event: "stop",
       playerID: this.smallID(),
-      type: GameUpdateType.EmbargoEvent,
+      embargoedID: other.smallID(),
     });
   }
 
@@ -754,7 +1293,13 @@ export class PlayerImpl implements Player {
     return this._team === other.team();
   }
 
-  isFriendly(other: Player): boolean {
+  isFriendly(other: Player, treatAFKFriendly: boolean = false): boolean {
+    if (other === this) {
+      return true;
+    }
+    if (other.isDisconnected() && !treatAFKFriendly) {
+      return false;
+    }
     return this.isOnSameTeam(other) || this.isAlliedWith(other);
   }
 
@@ -762,15 +1307,48 @@ export class PlayerImpl implements Player {
     return this._gold;
   }
 
+  tradeGold(): Gold {
+    return this._tradeGold;
+  }
+
+  addTradeGold(toAdd: Gold): void {
+    this._tradeGold += toAdd;
+  }
+
+  trainGold(): Gold {
+    return this._trainGold;
+  }
+
+  addTrainGold(toAdd: Gold): void {
+    this._trainGold += toAdd;
+  }
+
+  piracyGold(): Gold {
+    return this._piracyGold;
+  }
+
+  addPiracyGold(toAdd: Gold): void {
+    this._piracyGold += toAdd;
+  }
+
+  goldEarned(): Gold {
+    return this._goldEarned;
+  }
+
   addGold(toAdd: Gold, tile?: TileRef): void {
     this._gold += toAdd;
+    // Every gold grant flows through here (workers, trade, trains, piracy,
+    // conquest, donations) — track lifetime income for the leaderboard's
+    // "Gold Income/min" column. Starting gold is assigned directly to the
+    // field in the constructor and deliberately does not count as income.
+    this._goldEarned += toAdd;
     if (tile) {
       this.mg.addUpdate({
-        gold: Number(toAdd),
+        type: GameUpdateType.BonusEvent,
         player: this.id(),
         tile,
+        gold: Number(toAdd),
         troops: 0,
-        type: GameUpdateType.BonusEvent,
       });
     }
   }
@@ -822,7 +1400,7 @@ export class PlayerImpl implements Player {
       );
     }
 
-    const cost = this.mg.unitInfo(type).cost(this);
+    const cost = this.mg.unitInfo(type).cost(this.mg, this);
     const b = new UnitImpl(
       type,
       this.mg,
@@ -832,6 +1410,7 @@ export class PlayerImpl implements Player {
       params,
     );
     this._units.push(b);
+    this._myUnitsVersion++;
     this.recordUnitConstructed(type);
     this.removeGold(cost);
     this.removeTroops("troops" in params ? (params.troops ?? 0) : 0);
@@ -842,59 +1421,153 @@ export class PlayerImpl implements Player {
   }
 
   public findUnitToUpgrade(type: UnitType, targetTile: TileRef): Unit | false {
-    const range = this.mg.config().structureMinDist();
-    const existing = this.mg
-      .nearbyUnits(targetTile, range, type)
-      .sort((a, b) => a.distSquared - b.distSquared);
-    if (existing.length === 0) {
-      return false;
-    }
-    const { unit } = existing[0];
-    if (!this.canUpgradeUnit(unit.type())) {
+    const unit = this.findExistingUnitToUpgrade(type, targetTile);
+    if (unit === false || !this.canUpgradeUnit(unit)) {
       return false;
     }
     return unit;
   }
 
-  public canUpgradeUnit(unitType: UnitType): boolean {
-    if (!this.mg.config().unitInfo(unitType).upgradable) {
-      return false;
-    }
+  private findExistingUnitToUpgrade(
+    type: UnitType,
+    targetTile: TileRef,
+  ): Unit | false {
+    const closest = findClosestBy(
+      this.mg.nearbyUnits(
+        targetTile,
+        this.mg.config().structureMinDist(),
+        type,
+        undefined,
+        true,
+      ),
+      (entry) => entry.distSquared,
+    );
+
+    return closest?.unit ?? false;
+  }
+
+  private canBuildUnitType(
+    unitType: UnitType,
+    knownCost: Gold | null = null,
+  ): boolean {
     if (this.mg.config().isUnitDisabled(unitType)) {
       return false;
     }
-    if (this._gold < this.mg.config().unitInfo(unitType).cost(this)) {
+    const cost = knownCost ?? this.mg.unitInfo(unitType).cost(this.mg, this);
+    if (this._gold < cost) {
+      return false;
+    }
+    if (unitType !== UnitType.MIRVWarhead && !this.isAlive()) {
+      return false;
+    }
+    return true;
+  }
+
+  private canUpgradeUnitType(unitType: UnitType): boolean {
+    return Boolean(this.mg.config().unitInfo(unitType).upgradable);
+  }
+
+  private isUnitValidToUpgrade(unit: Unit): boolean {
+    if (unit.isUnderConstruction()) {
+      return false;
+    }
+    if (unit.isMarkedForDeletion()) {
+      return false;
+    }
+    if (unit.owner() !== this) {
+      return false;
+    }
+    return true;
+  }
+
+  public canUpgradeUnit(unit: Unit): boolean {
+    if (!this.canUpgradeUnitType(unit.type())) {
+      return false;
+    }
+    if (!this.canBuildUnitType(unit.type())) {
+      return false;
+    }
+    if (!this.isUnitValidToUpgrade(unit)) {
       return false;
     }
     return true;
   }
 
   upgradeUnit(unit: Unit) {
-    const cost = this.mg.unitInfo(unit.type()).cost(this);
+    const cost = this.mg.unitInfo(unit.type()).cost(this.mg, this);
     this.removeGold(cost);
     unit.increaseLevel();
     this.recordUnitConstructed(unit.type());
   }
 
-  public buildableUnits(tile: TileRef): BuildableUnit[] {
-    const validTiles = this.validStructureSpawnTiles(tile);
-    return Object.values(UnitType).map((u) => {
+  public buildableUnits(
+    tile: TileRef | null,
+    units: readonly PlayerBuildableUnitType[] = PlayerBuildable.types,
+  ): BuildableUnit[] {
+    const mg = this.mg;
+    const config = mg.config();
+    const rail = mg.railNetwork();
+    const inSpawnPhase = mg.inSpawnPhase();
+
+    const validTiles =
+      tile !== null && units.some((u) => Structures.has(u))
+        ? this.validStructureSpawnTiles(tile)
+        : [];
+
+    const len = units.length;
+    const result = new Array<BuildableUnit>(len);
+
+    for (let i = 0; i < len; i++) {
+      const u = units[i];
+
+      const cost = config.unitInfo(u).cost(mg, this);
       let canUpgrade: number | false = false;
-      if (!this.mg.inSpawnPhase()) {
-        const existingUnit = this.findUnitToUpgrade(u, tile);
-        if (existingUnit !== false) {
-          canUpgrade = existingUnit.id();
+      let canBuild: TileRef | false = false;
+
+      if (tile !== null && this.canBuildUnitType(u, cost) && !inSpawnPhase) {
+        if (this.canUpgradeUnitType(u)) {
+          const existingUnit = this.findExistingUnitToUpgrade(u, tile);
+          if (
+            existingUnit !== false &&
+            this.isUnitValidToUpgrade(existingUnit)
+          ) {
+            canUpgrade = existingUnit.id();
+          }
+        }
+        canBuild = this.canSpawnUnitType(u, tile, validTiles);
+      }
+
+      const buildNew = canBuild !== false && canUpgrade === false;
+
+      // Cumulative bulk-upgrade totals. Each upgrade raises the unit's level
+      // and the constructed count, so step n costs the same as if the player
+      // already had n extra units — cost(mg, this, n).
+      let upgradeCosts: Gold[] | undefined;
+      if (canUpgrade !== false) {
+        upgradeCosts = new Array<Gold>(MAX_UPGRADE_AMOUNT);
+        let total = 0n;
+        for (let n = 0; n < MAX_UPGRADE_AMOUNT; n++) {
+          total += config.unitInfo(u).cost(mg, this, n);
+          upgradeCosts[n] = total;
         }
       }
-      return {
-        canBuild: this.mg.inSpawnPhase()
-          ? false
-          : this.canBuild(u, tile, validTiles),
-        canUpgrade,
-        cost: this.mg.config().unitInfo(u).cost(this),
+
+      result[i] = {
         type: u,
-      } as BuildableUnit;
-    });
+        canBuild,
+        canUpgrade,
+        cost,
+        upgradeCosts,
+        overlappingRailroads: buildNew
+          ? rail.overlappingRailroads(u, canBuild as TileRef)
+          : [],
+        ghostRailPaths: buildNew
+          ? rail.computeGhostRailPaths(u, canBuild as TileRef)
+          : [],
+      };
+    }
+
+    return result;
   }
 
   canBuild(
@@ -902,23 +1575,27 @@ export class PlayerImpl implements Player {
     targetTile: TileRef,
     validTiles: TileRef[] | null = null,
   ): TileRef | false {
-    if (this.mg.config().isUnitDisabled(unitType)) {
+    if (!this.canBuildUnitType(unitType)) {
       return false;
     }
 
-    const cost = this.mg.unitInfo(unitType).cost(this);
-    if (!this.isAlive() || this.gold() < cost) {
-      return false;
-    }
+    return this.canSpawnUnitType(unitType, targetTile, validTiles);
+  }
+
+  private canSpawnUnitType(
+    unitType: UnitType,
+    targetTile: TileRef,
+    validTiles: TileRef[] | null,
+  ): TileRef | false {
     switch (unitType) {
       case UnitType.MIRV:
         if (!this.mg.hasOwner(targetTile)) {
           return false;
         }
-        return this.nukeSpawn(targetTile);
+        return this.nukeSpawn(targetTile, unitType);
       case UnitType.AtomBomb:
       case UnitType.HydrogenBomb:
-        return this.nukeSpawn(targetTile);
+        return this.nukeSpawn(targetTile, unitType);
       case UnitType.MIRVWarhead:
         return targetTile;
       case UnitType.Port:
@@ -939,30 +1616,62 @@ export class PlayerImpl implements Player {
       case UnitType.SAMLauncher:
       case UnitType.City:
       case UnitType.Factory:
-      case UnitType.Construction:
         return this.landBasedStructureSpawn(targetTile, validTiles);
       default:
         assertNever(unitType);
     }
   }
 
-  nukeSpawn(tile: TileRef): TileRef | false {
+  nukeSpawn(tile: TileRef, nukeType: UnitType): TileRef | false {
+    const mg = this.mg;
+    if (mg.isSpawnImmunityActive()) {
+      return false;
+    }
+    // Impassable terrain cannot be nuked.
+    if (mg.isImpassable(tile)) {
+      return false;
+    }
     const owner = this.mg.owner(tile);
+    // Allow nuking teammates after the game is over (aftergame fun), but not in singleplayer.
+    const gameOver =
+      mg.getWinner() !== null &&
+      mg.config().gameConfig().gameType !== GameType.Singleplayer;
     if (owner.isPlayer()) {
-      if (this.isOnSameTeam(owner)) {
+      if (this.isOnSameTeam(owner) && !gameOver) {
         return false;
       }
     }
-    // only get missilesilos that are not on cooldown
-    const spawns = this.units(UnitType.MissileSilo)
-      .filter((silo) => {
-        return !silo.isInCooldown();
-      })
-      .sort(distSortUnit(this.mg, tile));
-    if (spawns.length === 0) {
-      return false;
+    const config = mg.config();
+
+    // Prevent launching nukes that would hit teammate structures (only in team games).
+    // Disabled after game-over so players can nuke teammates in the aftergame.
+    if (
+      config.gameConfig().gameMode === GameMode.Team &&
+      nukeType !== UnitType.MIRV &&
+      !gameOver
+    ) {
+      const magnitude = config.nukeMagnitudes(nukeType);
+      const wouldHitTeammate = mg.anyUnitNearby(
+        tile,
+        magnitude.outer,
+        Structures.types,
+        (unit) => unit.owner().isPlayer() && this.isOnSameTeam(unit.owner()),
+      );
+      if (wouldHitTeammate) {
+        return false;
+      }
     }
-    return spawns[0].tile();
+
+    // only get missilesilos that are not on cooldown and not under construction
+    const readySilos = this.units(UnitType.MissileSilo).filter(
+      (silo) =>
+        silo.isActive() && !silo.isInCooldown() && !silo.isUnderConstruction(),
+    );
+    readySilos.sort(
+      (a, b) =>
+        mg.manhattanDist(a.tile(), tile) - mg.manhattanDist(b.tile(), tile),
+    );
+    return readySilos[0]?.tile() ?? false;
   }
 
   portSpawn(tile: TileRef, validTiles: TileRef[] | null): TileRef | false {
@@ -972,7 +1681,7 @@ export class PlayerImpl implements Player {
         manhattanDistFN(tile, this.mg.config().radiusPortSpawn()),
       ),
     )
-      .filter((t) => this.mg.owner(t) === this && this.mg.isOceanShore(t))
+      .filter((t) => this.mg.owner(t) === this && this.mg.isShore(t))
       .sort(
         (a, b) =>
           this.mg.manhattanDist(a, tile) - this.mg.manhattanDist(b, tile),
@@ -989,22 +1698,26 @@ export class PlayerImpl implements Player {
   }
 
   warshipSpawn(tile: TileRef): TileRef | false {
-    if (!this.mg.isOcean(tile)) {
+    if (!this.mg.isWater(tile)) {
       return false;
     }
-    const spawns = this.units(UnitType.Port).sort(
-      (a, b) =>
-        this.mg.manhattanDist(a.tile(), tile) -
-        this.mg.manhattanDist(b.tile(), tile),
+
+    const tileComponent = this.mg.getWaterComponent(tile);
+    const bestPort = findClosestBy(
+      this.units(UnitType.Port),
+      (port) => this.mg.manhattanDist(port.tile(), tile),
+      (port) =>
+        port.isActive() &&
+        !port.isUnderConstruction() &&
+        tileComponent !== null &&
+        this.mg.hasWaterComponent(port.tile(), tileComponent),
     );
-    if (spawns.length === 0) {
-      return false;
-    }
-    return spawns[0].tile();
+
+    return bestPort?.tile() ?? false;
   }
 
   landBasedUnitSpawn(tile: TileRef): TileRef | false {
-    return this.mg.isLand(tile) ? tile : false;
+    return this.mg.isLand(tile) && !this.mg.isImpassable(tile) ? tile : false;
   }
 
   landBasedStructureSpawn(
@@ -1024,29 +1737,65 @@ export class PlayerImpl implements Player {
     }
     const searchRadius = 15;
     const searchRadiusSquared = searchRadius ** 2;
-    const types = Object.values(UnitType).filter((unitTypeValue) => {
-      return this.mg.config().unitInfo(unitTypeValue).territoryBound;
-    });
 
-    const nearbyUnits = this.mg.nearbyUnits(tile, searchRadius * 2, types);
-    const nearbyTiles = this.mg.bfs(tile, (gm, t) => {
+    const nearbyUnits = this.mg.nearbyUnits(
+      tile,
+      searchRadius * 2,
+      Structures.types,
+      undefined,
+      true,
+    );
+    // Flood the player's own tiles inside the radius. Same traversal as
+    // GameMap.bfs (stack, N/S/W/E push order) so `nearbyTiles` comes out in
+    // the same order — the stable sort below keeps that order for ties and
+    // callers take the first entry — but on the shared visited array instead
+    // of a Set per call (nation placement calls this per candidate tile).
+    const map = this.mg.map();
+    const w = map.width();
+    const cx = tile % w;
+    const cy = (tile / w) | 0;
+    const smallID = this.smallID();
+    const inside = (t: TileRef): boolean => {
+      const dx = (t % w) - cx;
+      const dy = ((t / w) | 0) - cy;
       return (
-        this.mg.euclideanDistSquared(tile, t) < searchRadiusSquared &&
-        gm.ownerID(t) === this.smallID()
+        dx * dx + dy * dy < searchRadiusSquared && map.ownerID(t) === smallID
       );
-    });
-    const validSet: Set<TileRef> = new Set(nearbyTiles);
+    };
+    const scratch = tileTraversalScratch(this.mg);
+    const gen = bumpTraversalGeneration(scratch);
+    const visited = scratch.visited;
+    const stack = scratch.stack;
+    stack.length = 0;
+    const nearbyTiles: TileRef[] = [];
+    if (inside(tile)) {
+      visited[tile] = gen;
+      nearbyTiles.push(tile);
+      stack.push(tile);
+    }
+    const visit = (n: TileRef) => {
+      if (visited[n] !== gen && inside(n)) {
+        visited[n] = gen;
+        nearbyTiles.push(n);
+        stack.push(n);
+      }
+    };
+    while (stack.length > 0) {
+      map.forEachNeighbor(stack.pop()!, visit);
+    }
 
     const minDistSquared = this.mg.config().structureMinDist() ** 2;
+    const valid: TileRef[] = [];
     for (const t of nearbyTiles) {
+      let blocked = false;
       for (const { unit } of nearbyUnits) {
         if (this.mg.euclideanDistSquared(unit.tile(), t) < minDistSquared) {
-          validSet.delete(t);
+          blocked = true;
           break;
         }
       }
+      if (!blocked) valid.push(t);
     }
-    const valid = Array.from(validSet);
     valid.sort(
       (a, b) =>
         this.mg.euclideanDistSquared(a, tile) -
@@ -1056,14 +1805,14 @@ export class PlayerImpl implements Player {
   }
 
   tradeShipSpawn(targetTile: TileRef): TileRef | false {
-    const spawns = this.units(UnitType.Port).filter(
-      (u) => u.tile() === targetTile,
-    );
-    if (spawns.length === 0) {
-      return false;
-    }
-    return spawns[0].tile();
+    return this.units(UnitType.Port).find((u) => u.tile() === targetTile)
+      ? targetTile
+      : false;
   }
+  tileChangeVersion(): number {
+    return this._tileChangeVersion;
+  }
+
   lastTileChange(): Tick {
     return this._lastTileChange;
   }
@@ -1072,8 +1821,32 @@ export class PlayerImpl implements Player {
     return this._isDisconnected;
   }
 
-  markDisconnected(isDisconnected: boolean): void {
+  markDisconnected(
+    isDisconnected: boolean,
+    snapshot?: DisconnectSnapshot,
+  ): void {
     this._isDisconnected = isDisconnected;
+    if (isDisconnected) {
+      if (this._disconnectSnapshot === null) {
+        const team = this.team();
+        this._disconnectSnapshot = snapshot ?? {
+          currentTick: this.mg.ticks(),
+          teamTiles: team ? this.mg.teamTilesOwned(team) : 0,
+          totalLand: this.mg.totalLandTiles(),
+          wasAlive: this.isAlive(),
+        };
+      }
+    } else {
+      this._disconnectSnapshot = null;
+    }
+  }
+
+  disconnectSnapshot(): DisconnectSnapshot | null {
+    return this._disconnectSnapshot;
+  }
+
+  disconnectedAtTick(): number | null {
+    return this._disconnectSnapshot?.currentTick ?? null;
   }
 
   hash(): number {
@@ -1092,13 +1865,13 @@ export class PlayerImpl implements Player {
 
   public playerProfile(): PlayerProfile {
     const rel = {
-      alliances: this.alliances().map((a) => a.other(this).smallID()),
       relations: Object.fromEntries(
         this.allRelationsSorted().map(({ player, relation }) => [
           player.smallID(),
           relation,
         ]),
       ),
+      alliances: this.alliances().map((a) => a.other(this).smallID()),
     };
     return rel;
   }
@@ -1128,39 +1901,50 @@ export class PlayerImpl implements Player {
     return this._outgoingAttacks;
   }
   incomingAttacks(): Attack[] {
-    return this._incomingAttacks;
+    return this._incomingAttacks.filter((a) => a.attacker().isAlive());
+  }
+
+  public isImmune(): boolean {
+    if (this.type() === PlayerType.Human) {
+      return this.mg.isSpawnImmunityActive();
+    }
+    if (this.type() === PlayerType.Nation) {
+      return this.mg.isNationSpawnImmunityActive();
+    }
+    return false;
+  }
+
+  public canAttackPlayer(
+    player: Player,
+    treatAFKFriendly: boolean = false,
+  ): boolean {
+    if (this.type() !== PlayerType.Human) {
+      // Only human attackers respect PVP immunity
+      return !this.isFriendly(player, treatAFKFriendly);
+    }
+    return !player.isImmune() && !this.isFriendly(player, treatAFKFriendly);
   }
 
   public canAttack(tile: TileRef): boolean {
-    if (
-      this.mg.hasOwner(tile) &&
-      this.mg.config().numSpawnPhaseTurns() +
-        this.mg.config().spawnImmunityDuration() >
-        this.mg.ticks()
-    ) {
+    const owner = this.mg.owner(tile);
+    if (owner === this) {
       return false;
     }
 
-    if (this.mg.owner(tile) === this) {
+    if (owner.isPlayer() && !this.canAttackPlayer(owner)) {
       return false;
     }
-    const other = this.mg.owner(tile);
-    if (other.isPlayer()) {
-      if (this.isFriendly(other)) {
-        return false;
-      }
-    }
 
-    if (!this.mg.isLand(tile)) {
+    if (!this.mg.isLand(tile) || this.mg.isImpassable(tile)) {
       return false;
     }
     if (this.mg.hasOwner(tile)) {
-      return this.sharesBorderWith(other);
+      return this.sharesBorderWith(owner);
     } else {
       for (const t of this.mg.bfs(
         tile,
         andFN(
-          (gm, t) => !gm.hasOwner(t) && gm.isLand(t),
+          (gm, t) => !gm.hasOwner(t) && gm.isLand(t) && !gm.isImpassable(t),
           manhattanDistFN(tile, 200),
         ),
       )) {
@@ -1175,36 +1959,221 @@ export class PlayerImpl implements Player {
   }
 
   bestTransportShipSpawn(targetTile: TileRef): TileRef | false {
-    return bestShoreDeploymentSource(this.mg, this, targetTile);
+    return bestShoreDeploymentSource(this.mg, this, targetTile) ?? false;
   }
 
-  // It's a probability list, so if an element appears twice it's because it's
-  // twice more likely to be picked later.
-  tradingPorts(port: Unit): Unit[] {
-    const ports = this.mg
-      .players()
-      .filter((p) => p !== port.owner() && p.canTrade(port.owner()))
-      .flatMap((p) => p.units(UnitType.Port))
-      .sort((p1, p2) => {
-        return (
-          this.mg.manhattanDist(port.tile(), p1.tile()) -
-          this.mg.manhattanDist(port.tile(), p2.tile())
-        );
+  snapshot(w: SnapshotWriter): PlayerState {
+    const box = this.largestClusterBoundingBox;
+    return {
+      smallID: this._smallID,
+      info: playerInfoData(this.playerInfo),
+      team: this._team,
+      lastTileChange: this._lastTileChange,
+      tileChangeVersion: this._tileChangeVersion,
+      random: w.random(this._pseudo_random),
+      gold: this._gold,
+      troops: this._troops,
+      tradeGold: this._tradeGold,
+      trainGold: this._trainGold,
+      piracyGold: this._piracyGold,
+      goldEarned: this._goldEarned,
+      markedTraitorTick: this.markedTraitorTick,
+      markedDoomsdayClockTick: this.markedDoomsdayClockTick,
+      rottedAtTick: this.rottedAtTick,
+      betrayalCount: this._betrayalCount,
+      embargoes: [...this.embargoes.values()].map((e) => ({
+        target: w.player(e.target),
+        createdAt: e.createdAt,
+        isTemporary: e.isTemporary,
+      })),
+      tiles: w.tiles(this._tiles),
+      borderTiles: w.tiles(this._borderTiles),
+      units: this._units.map((u) => w.unit(u)),
+      unitsVersion: this._myUnitsVersion,
+      pastOutgoingAllianceRequests: this.pastOutgoingAllianceRequests.map((r) =>
+        w.allianceRequest(r),
+      ),
+      expiredAlliances: this._expiredAlliances.map((a) =>
+        w.alliance(a as MutableAlliance),
+      ),
+      targets: this.targets_.map((t) => ({
+        tick: t.tick,
+        target: w.player(t.target),
+      })),
+      outgoingEmojis: this.outgoingEmojis_.map((e) => ({ ...e })),
+      outgoingQuickChats: [...this.outgoingQuickChats_],
+      sentDonations: this.sentDonations.map((d) => ({
+        recipient: w.player(d.recipient),
+        tick: d.tick,
+      })),
+      relations: [...this.relations].map(([p, r]) => [w.player(p), r]),
+      lastDeleteUnitTick: this.lastDeleteUnitTick,
+      lastEmbargoAllTick: this.lastEmbargoAllTick,
+      incomingAttacks: this._incomingAttacks.map((a) => w.attack(a)),
+      outgoingAttacks: this._outgoingAttacks.map((a) => w.attack(a)),
+      outgoingLandAttacks: this._outgoingLandAttacks.map((a) => w.attack(a)),
+      alliances: this._alliances.map((a) => w.alliance(a)),
+      spawnTile: this._spawnTile ?? null,
+      isDisconnected: this._isDisconnected,
+      disconnectSnapshot: this._disconnectSnapshot
+        ? { ...this._disconnectSnapshot }
+        : null,
+      // Never assigned until the first PlayerExecution tick; keep that apart
+      // from an explicit null.
+      largestClusterBoundingBox: box
+        ? {
+            minX: box.min.x,
+            minY: box.min.y,
+            maxX: box.max.x,
+            maxY: box.max.y,
+          }
+        : box,
+      numUnitsConstructed: Object.entries(this.numUnitsConstructed).map(
+        ([type, n]) => [type as UnitType, n],
+      ),
+    };
+  }
+
+  /** Fills a prototype-only shell; see RestorableExecution.restoreSnapshot. */
+  restoreSnapshot(s: PlayerState, r: SnapshotReader): void {
+    this.mg = r.game;
+    this._smallID = s.smallID;
+    this.playerInfo = r.game.findPlayerInfo(s.info.id) ?? newPlayerInfo(s.info);
+    this._team = s.team;
+    this._lastTileChange = s.lastTileChange;
+    this._tileChangeVersion = s.tileChangeVersion;
+    this._pseudo_random = r.random(s.random);
+    this._gold = s.gold;
+    this._troops = s.troops;
+    this._tradeGold = s.tradeGold;
+    this._trainGold = s.trainGold;
+    this._piracyGold = s.piracyGold;
+    this._goldEarned = s.goldEarned;
+    this.markedTraitorTick = s.markedTraitorTick;
+    this.markedDoomsdayClockTick = s.markedDoomsdayClockTick;
+    this.rottedAtTick = s.rottedAtTick;
+    this._betrayalCount = s.betrayalCount;
+    this.embargoes = new Map();
+    for (const e of s.embargoes) {
+      this.embargoes.set(r.playerID(e.target), {
+        target: r.player(e.target),
+        createdAt: e.createdAt,
+        isTemporary: e.isTemporary,
       });
-
-    const weightedPorts: Unit[] = [];
-
-    for (const [i, otherPort] of ports.entries()) {
-      const expanded = new Array<Unit>(otherPort.level()).fill(otherPort);
-      weightedPorts.push(...expanded);
-      if (i < this.mg.config().proximityBonusPortsNb(ports.length)) {
-        weightedPorts.push(...expanded);
-      }
-      if (port.owner().isFriendly(otherPort.owner())) {
-        weightedPorts.push(...expanded);
-      }
     }
-
-    return weightedPorts;
+    this._tiles = new TileSet(s.tiles);
+    this._borderTiles = new TileSet(s.borderTiles);
+    this._units = s.units.map((u) => r.unit(u));
+    this._myUnitsVersion = s.unitsVersion;
+    this.myUnitsMemo = new Map();
+    this.myUnitCountMemo = new Map();
+    this.myUnitsOwnedMemo = new Map();
+    this.pastOutgoingAllianceRequests = s.pastOutgoingAllianceRequests.map(
+      (i) => r.allianceRequest<AllianceRequest>(i),
+    );
+    this._expiredAlliances = s.expiredAlliances.map((i) => r.alliance(i));
+    this.targets_ = s.targets.map((t) => ({
+      tick: t.tick,
+      target: r.player(t.target),
+    }));
+    this.outgoingEmojis_ = s.outgoingEmojis.map((e) => ({ ...e }));
+    this.outgoingQuickChats_ = new Map(s.outgoingQuickChats);
+    this.sentDonations = s.sentDonations.map(
+      (d) => new Donation(r.player(d.recipient), d.tick),
+    );
+    this.relations = new Map(
+      s.relations.map(([p, rel]) => [r.player(p), rel] as const),
+    );
+    this.lastDeleteUnitTick = s.lastDeleteUnitTick;
+    this.lastEmbargoAllTick = s.lastEmbargoAllTick;
+    this._incomingAttacks = s.incomingAttacks.map((i) => r.attack(i));
+    this._outgoingAttacks = s.outgoingAttacks.map((i) => r.attack(i));
+    this._outgoingLandAttacks = s.outgoingLandAttacks.map((i) => r.attack(i));
+    this._alliances = s.alliances.map((i) => r.alliance(i));
+    this._spawnTile = s.spawnTile ?? undefined;
+    this._isDisconnected = s.isDisconnected;
+    this._disconnectSnapshot = s.disconnectSnapshot
+      ? { ...s.disconnectSnapshot }
+      : null;
+    this.lastSentUpdate = undefined;
+    const box = s.largestClusterBoundingBox;
+    this.largestClusterBoundingBox = box
+      ? {
+          min: new Cell(box.minX, box.minY),
+          max: new Cell(box.maxX, box.maxY),
+        }
+      : (box as null);
+    this.numUnitsConstructed = Object.fromEntries(s.numUnitsConstructed);
+    this.nearbyMemo = null;
   }
 }
+
+export const PlayerSnapshot = snapshotType({
+  name: "Player",
+  version: 1,
+  schema: z.object({
+    smallID: zInt(),
+    info: PlayerInfoSchema,
+    team: z.string().nullable(),
+    lastTileChange: zInt(),
+    tileChangeVersion: zInt(),
+    random: zRandom(),
+    gold: z.bigint(),
+    troops: z.bigint(),
+    tradeGold: z.bigint(),
+    trainGold: z.bigint(),
+    piracyGold: z.bigint(),
+    goldEarned: z.bigint(),
+    markedTraitorTick: zInt(),
+    markedDoomsdayClockTick: zInt(),
+    rottedAtTick: zInt(),
+    betrayalCount: zInt(),
+    embargoes: z.array(
+      z.object({
+        target: zPlayerRef(),
+        createdAt: zInt(),
+        isTemporary: z.boolean(),
+      }),
+    ),
+    tiles: zTiles(),
+    borderTiles: zTiles(),
+    units: z.array(zRef()),
+    unitsVersion: zInt(),
+    pastOutgoingAllianceRequests: z.array(zRef()),
+    expiredAlliances: z.array(zRef()),
+    targets: z.array(z.object({ tick: zInt(), target: zPlayerRef() })),
+    outgoingEmojis: z.array(
+      z.object({
+        message: z.string(),
+        senderID: zInt(),
+        recipientID: z.union([zInt(), z.literal(AllPlayers)]),
+        createdAt: zInt(),
+      }),
+    ),
+    outgoingQuickChats: z.array(z.tuple([zInt(), zInt()])),
+    sentDonations: z.array(z.object({ recipient: zPlayerRef(), tick: zInt() })),
+    relations: z.array(z.tuple([zPlayerRef(), zNum()])),
+    lastDeleteUnitTick: zInt(),
+    lastEmbargoAllTick: zInt(),
+    incomingAttacks: z.array(zRef()),
+    outgoingAttacks: z.array(zRef()),
+    outgoingLandAttacks: z.array(zRef()),
+    alliances: z.array(zRef()),
+    spawnTile: zTile().nullable(),
+    isDisconnected: z.boolean(),
+    disconnectSnapshot: z
+      .object({
+        currentTick: zInt(),
+        teamTiles: zInt(),
+        totalLand: zInt(),
+        wasAlive: z.boolean(),
+      })
+      .nullable(),
+    largestClusterBoundingBox: z
+      .object({ minX: zInt(), minY: zInt(), maxX: zInt(), maxY: zInt() })
+      .nullable()
+      .optional(),
+    numUnitsConstructed: z.array(z.tuple([UnitTypeSchema, zInt()])),
+  }),
+});
+export type PlayerState = z.infer<typeof PlayerSnapshot.schema>;

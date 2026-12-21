@@ -1,3 +1,5 @@
+import { DeleteUnitExecution } from "../src/core/execution/DeleteUnitExecution";
+import { SpawnExecution } from "../src/core/execution/SpawnExecution";
 import {
   Game,
   Player,
@@ -6,13 +8,14 @@ import {
   Unit,
   UnitType,
 } from "../src/core/game/Game";
-import { DeleteUnitExecution } from "../src/core/execution/DeleteUnitExecution";
-import { SpawnExecution } from "../src/core/execution/SpawnExecution";
 import { TileRef } from "../src/core/game/GameMap";
+import { GameID } from "../src/core/Schemas";
 import { setup } from "./util/Setup";
+import { executeTicks } from "./util/utils";
 
 describe("DeleteUnitExecution Security Tests", () => {
   let game: Game;
+  const gameID: GameID = "game_id";
   let player: Player;
   let enemyPlayer: Player;
   let unit: Unit;
@@ -44,13 +47,19 @@ describe("DeleteUnitExecution Security Tests", () => {
     const enemySpawn: TileRef = game.ref(0, 15);
 
     game.addExecution(
-      new SpawnExecution(game.player(player1Info.id).info(), playerSpawn),
-      new SpawnExecution(game.player(player2Info.id).info(), enemySpawn),
+      new SpawnExecution(
+        gameID,
+        game.player(player1Info.id).info(),
+        playerSpawn,
+      ),
+      new SpawnExecution(
+        gameID,
+        game.player(player2Info.id).info(),
+        enemySpawn,
+      ),
     );
 
-    while (game.inSpawnPhase()) {
-      game.executeNextTick();
-    }
+    executeTicks(game, game.config().deleteUnitCooldown() + 1);
 
     player = game.player(player1Info.id);
     enemyPlayer = game.player(player2Info.id);
@@ -66,6 +75,9 @@ describe("DeleteUnitExecution Security Tests", () => {
     if (!tileOwner.isPlayer() || tileOwner.id() !== player.id()) {
       throw new Error("Unit is not on player's territory");
     }
+
+    game.config().deleteUnitCooldown = () => 10;
+    game.config().deletionMarkDuration = () => 10;
   });
 
   describe("Security Validations", () => {
@@ -79,6 +91,7 @@ describe("DeleteUnitExecution Security Tests", () => {
       execution.init(game, 0);
 
       expect(execution.isActive()).toBe(false);
+      expect(enemyUnit.isMarkedForDeletion()).toBe(false);
     });
 
     it("should prevent deleting units on enemy territory", () => {
@@ -90,34 +103,52 @@ describe("DeleteUnitExecution Security Tests", () => {
         execution.init(game, 0);
 
         expect(execution.isActive()).toBe(false);
+        expect(unit.isMarkedForDeletion()).toBe(false);
       }
     });
 
     it("should prevent deleting units during spawn phase", () => {
-      jest.spyOn(game, "inSpawnPhase").mockReturnValue(true);
+      vi.spyOn(game, "inSpawnPhase").mockReturnValue(true);
 
       const execution = new DeleteUnitExecution(player, unit.id());
       execution.init(game, 0);
 
       expect(execution.isActive()).toBe(false);
-    });
-
-    it("should allow deleting the last city (suicide)", () => {
-      jest.spyOn(game, "inSpawnPhase").mockReturnValue(false);
-
-      const execution = new DeleteUnitExecution(player, unit.id());
-      execution.init(game, 0);
-
-      expect(unit.isActive()).toBe(false);
+      expect(unit.isMarkedForDeletion()).toBe(false);
     });
 
     it("should allow deleting units when all conditions are met", () => {
-      jest.spyOn(game, "inSpawnPhase").mockReturnValue(false);
+      vi.spyOn(game, "inSpawnPhase").mockReturnValue(false);
 
       const execution = new DeleteUnitExecution(player, unit.id());
       execution.init(game, 0);
 
+      expect(unit.isMarkedForDeletion()).toBe(true);
+    });
+
+    it("should delete after deletion delay", () => {
+      vi.spyOn(game, "inSpawnPhase").mockReturnValue(false);
+
+      const execution = new DeleteUnitExecution(player, unit.id());
+      game.addExecution(execution);
+
+      game.executeNextTick();
+      expect(unit.isMarkedForDeletion()).toBe(true);
+      expect(unit.isOverdueDeletion()).toBe(false);
+      executeTicks(game, game.config().deletionMarkDuration() + 1);
       expect(unit.isActive()).toBe(false);
+    });
+
+    it("should reset deletion if captured", () => {
+      vi.spyOn(game, "inSpawnPhase").mockReturnValue(false);
+
+      const execution = new DeleteUnitExecution(player, unit.id());
+      game.addExecution(execution);
+      game.executeNextTick();
+      expect(unit.isMarkedForDeletion()).toBe(true);
+      unit.setOwner(enemyPlayer);
+      expect(unit.isMarkedForDeletion()).toBe(false);
+      expect(unit.isActive()).toBe(true);
     });
   });
 });

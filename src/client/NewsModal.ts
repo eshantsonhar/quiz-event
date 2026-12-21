@@ -1,120 +1,53 @@
-import { LitElement, css, html } from "lit";
-import { resolveMarkdown } from "lit-markdown";
-import { customElement, property, query } from "lit/decorators.js";
-import changelog from "../../resources/changelog.md";
+import { html } from "lit";
+import { customElement, property } from "lit/decorators.js";
 import { translateText } from "../client/Utils";
-import "./components/baseComponents/Button";
-import "./components/baseComponents/Modal";
+import { assetUrl } from "../core/AssetUrls";
+import { BaseModal } from "./components/BaseModal";
+import { modalHeader } from "./components/ui/ModalHeader";
+import { renderMarkdown } from "./Markdown";
+import { normalizeNewsMarkdown } from "./NewsMarkdown";
 
 @customElement("news-modal")
-export class NewsModal extends LitElement {
-  @query("o-modal") private modalEl!: HTMLElement & {
-    open: () => void;
-    close: () => void;
-  };
-
-  connectedCallback() {
-    super.connectedCallback();
-    window.addEventListener("keydown", this.handleKeyDown);
-  }
-
-  disconnectedCallback() {
-    window.removeEventListener("keydown", this.handleKeyDown);
-    super.disconnectedCallback();
-  }
-
-  private handleKeyDown = (e: KeyboardEvent) => {
-    if (e.code === "Escape") {
-      e.preventDefault();
-      this.close();
-    }
-  };
+export class NewsModal extends BaseModal {
+  protected routerName = "news";
 
   @property({ type: String }) markdown = "Loading...";
 
-  private initialized: boolean = false;
+  private initialized = false;
 
-  static styles = css`
-    :host {
-      display: block;
-    }
+  protected renderHeaderSlot() {
+    return modalHeader({
+      title: translateText("news.title"),
+      onBack: () => this.close(),
+      ariaLabel: translateText("common.back"),
+    });
+  }
 
-    .news-container {
-      overflow-y: auto;
-      padding: 1rem;
-      display: flex;
-      flex-direction: column;
-      gap: 1.5rem;
-    }
-
-    .news-content {
-      color: #ddd;
-      line-height: 1.5;
-      background: rgba(0, 0, 0, 0.6);
-      border-radius: 8px;
-      padding: 1rem;
-    }
-
-    .news-content a {
-      color: #4a9eff !important;
-      text-decoration: underline !important;
-      transition: color 0.2s ease;
-    }
-
-    .news-content a:hover {
-      color: #6fb3ff !important;
-    }
-  `;
-
-  render() {
+  protected renderBody() {
     return html`
-      <o-modal title=${translateText("news.title")}>
-        <div class="options-layout">
-          <div class="options-section">
-            <div class="news-container">
-              <div class="news-content">
-                ${resolveMarkdown(this.markdown, {
-                  includeImages: true,
-                  includeCodeBlockClassNames: true,
-                })}
-              </div>
-            </div>
-          </div>
-        </div>
-        <o-button
-          title=${translateText("common.close")}
-          @click=${this.close}
-          blockDesktop
-        ></o-button>
-      </o-modal>
+      <div
+        class="prose prose-invert prose-sm max-w-none px-6 py-3
+          [&_a]:text-blue-400 [&_a:hover]:text-blue-300 transition-colors
+          [&_h1]:text-2xl [&_h1]:font-bold [&_h1]:mb-4 [&_h1]:text-white [&_h1]:border-b [&_h1]:border-white/10 [&_h1]:pb-2
+          [&_h2]:text-xl [&_h2]:font-bold [&_h2]:mt-6 [&_h2]:mb-3 [&_h2]:text-blue-200
+          [&_h3]:text-lg [&_h3]:font-semibold [&_h3]:mt-4 [&_h3]:mb-2 [&_h3]:text-blue-100
+          [&_ul]:pl-5 [&_ul]:my-3 [&_ul]:list-disc [&_ul]:space-y-1
+          [&_li]:text-gray-300 [&_li]:leading-relaxed
+          [&_p]:text-gray-300 [&_p]:mb-3 [&_strong]:text-white [&_strong]:font-bold"
+      >
+        ${renderMarkdown(this.markdown, { includeImages: true })}
+      </div>
     `;
   }
 
-  public open() {
+  protected onOpen(): void {
     if (!this.initialized) {
       this.initialized = true;
-      fetch(changelog)
+      fetch(assetUrl("changelog.md"))
         .then((response) => (response.ok ? response.text() : "Failed to load"))
-        .then((markdown) =>
-          markdown
-            .replace(
-              /(?<!\()\bhttps:\/\/github\.com\/openfrontio\/OpenFrontIO\/pull\/(\d+)\b/g,
-              (_match, prNumber) =>
-                `[#${prNumber}](https://github.com/openfrontio/OpenFrontIO/pull/${prNumber})`,
-            )
-            .replace(
-              /(?<!\()\bhttps:\/\/github\.com\/openfrontio\/OpenFrontIO\/compare\/([\w.-]+)\b/g,
-              (_match, comparison) =>
-                `[${comparison}](https://github.com/openfrontio/OpenFrontIO/compare/${comparison})`,
-            ),
-        )
-        .then((markdown) => (this.markdown = markdown));
+        .then((markdown) => normalizeNewsMarkdown(markdown))
+        .then((markdown) => (this.markdown = markdown))
+        .catch(() => (this.markdown = "Failed to load"));
     }
-    this.requestUpdate();
-    this.modalEl?.open();
-  }
-
-  private close() {
-    this.modalEl?.close();
   }
 }

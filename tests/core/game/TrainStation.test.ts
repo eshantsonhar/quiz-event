@@ -1,47 +1,75 @@
-import { Cluster, TrainStation } from "../../../src/core/game/TrainStation";
-import { Game, Player, Unit, UnitType } from "../../../src/core/game/Game";
+import { GameUpdateType } from "src/core/game/GameUpdates";
+import { vi, type Mocked } from "vitest";
+import { Config } from "../../../src/core/configuration/Config";
 import { TrainExecution } from "../../../src/core/execution/TrainExecution";
+import {
+  Difficulty,
+  Game,
+  GameMapSize,
+  GameMapType,
+  GameMode,
+  GameType,
+  Player,
+  Unit,
+  UnitType,
+} from "../../../src/core/game/Game";
+import { Cluster, TrainStation } from "../../../src/core/game/TrainStation";
+import { UserSettings } from "../../../src/core/game/UserSettings";
+import { GameConfig } from "../../../src/core/Schemas";
 
-jest.mock("../../../src/core/game/Game");
-jest.mock("../../../src/core/execution/TrainExecution");
-jest.mock("../../../src/core/PseudoRandom");
+vi.mock("../../../src/core/game/Game");
+vi.mock("../../../src/core/execution/TrainExecution");
+vi.mock("../../../src/core/PseudoRandom");
 
 describe("TrainStation", () => {
-  let game: jest.Mocked<Game>;
-  let unit: jest.Mocked<Unit>;
-  let player: jest.Mocked<Player>;
-  let trainExecution: jest.Mocked<TrainExecution>;
+  let game: Mocked<Game>;
+  let gameStats: {
+    trainExternalTrade: ReturnType<typeof vi.fn>;
+    trainSelfTrade: ReturnType<typeof vi.fn>;
+  };
+  let unit: Mocked<Unit>;
+  let player: Mocked<Player>;
+  let trainExecution: Mocked<TrainExecution>;
 
   beforeEach(() => {
+    gameStats = {
+      trainExternalTrade: vi.fn(),
+      trainSelfTrade: vi.fn(),
+    };
     game = {
-      ticks: jest.fn().mockReturnValue(123),
-      config: jest.fn().mockReturnValue({
-        trainGold: (isFriendly: boolean) =>
-          isFriendly ? BigInt(1000) : BigInt(500),
+      ticks: vi.fn().mockReturnValue(123),
+      config: vi.fn().mockReturnValue({
+        trainGold: (rel: string, _tradeStopsVisited: number) =>
+          rel !== "other" ? BigInt(1000) : BigInt(500),
       }),
-      addUpdate: jest.fn(),
-      addExecution: jest.fn(),
+      addUpdate: vi.fn(),
+      addExecution: vi.fn(),
+      stats: vi.fn().mockReturnValue(gameStats),
     } as any;
 
     player = {
-      addGold: jest.fn(),
+      addGold: vi.fn(),
+      addTrainGold: vi.fn(),
       id: 1,
-      canTrade: jest.fn().mockReturnValue(true),
-      isFriendly: jest.fn().mockReturnValue(false),
+      canTrade: vi.fn().mockReturnValue(true),
+      isAlliedWith: vi.fn().mockReturnValue(false),
+      isOnSameTeam: vi.fn().mockReturnValue(false),
+      isFriendly: vi.fn().mockReturnValue(false),
     } as any;
 
     unit = {
-      owner: jest.fn().mockReturnValue(player),
-      level: jest.fn().mockReturnValue(1),
-      tile: jest.fn().mockReturnValue({ x: 0, y: 0 }),
-      type: jest.fn(),
-      isActive: jest.fn().mockReturnValue(true),
+      owner: vi.fn().mockReturnValue(player),
+      level: vi.fn().mockReturnValue(1),
+      tile: vi.fn().mockReturnValue({ x: 0, y: 0 }),
+      type: vi.fn(),
+      isActive: vi.fn().mockReturnValue(true),
     } as any;
 
     trainExecution = {
-      loadCargo: jest.fn(),
-      owner: jest.fn().mockReturnValue(player),
-      level: jest.fn(),
+      loadCargo: vi.fn(),
+      owner: vi.fn().mockReturnValue(player),
+      level: vi.fn(),
+      tradeStopsVisited: vi.fn().mockReturnValue(0),
     } as any;
   });
 
@@ -61,16 +89,70 @@ describe("TrainStation", () => {
 
     station.onTrainStop(trainExecution);
 
-    expect(unit.owner().addGold).toHaveBeenCalledWith(2000n, unit.tile());
+    expect(unit.owner().addGold).toHaveBeenCalledWith(1000n, unit.tile());
     expect(trainExecution.owner().addGold).toHaveBeenCalledWith(
-      2000n,
+      1000n,
       unit.tile(),
+    );
+  });
+
+  it("records external trade on the station owner", () => {
+    const stationOwner = {
+      addGold: vi.fn(),
+      addTrainGold: vi.fn(),
+      id: 1,
+      canTrade: vi.fn().mockReturnValue(true),
+      isAlliedWith: vi.fn().mockReturnValue(false),
+      isOnSameTeam: vi.fn().mockReturnValue(false),
+    } as any;
+    const trainOwner = {
+      addGold: vi.fn(),
+      addTrainGold: vi.fn(),
+      id: 2,
+      canTrade: vi.fn().mockReturnValue(true),
+      isAlliedWith: vi.fn().mockReturnValue(false),
+      isOnSameTeam: vi.fn().mockReturnValue(false),
+    } as any;
+
+    unit.type.mockReturnValue(UnitType.City);
+    unit.owner.mockReturnValue(stationOwner);
+    trainExecution.owner.mockReturnValue(trainOwner);
+    const station = new TrainStation(game, unit);
+
+    station.onTrainStop(trainExecution);
+
+    expect(stationOwner.addGold).toHaveBeenCalledWith(500n, unit.tile());
+    expect(trainOwner.addGold).toHaveBeenCalledWith(500n, unit.tile());
+    expect(stationOwner.addTrainGold).toHaveBeenCalledWith(500n);
+    expect(trainOwner.addTrainGold).toHaveBeenCalledWith(500n);
+    expect(gameStats.trainExternalTrade).toHaveBeenCalledWith(
+      stationOwner,
+      500n,
+    );
+    expect(gameStats.trainSelfTrade).toHaveBeenCalledWith(trainOwner, 500n);
+  });
+
+  it("passes tradeStopsVisited to trainGold", () => {
+    unit.type.mockReturnValue(UnitType.City);
+    const trainGoldSpy = vi.fn().mockReturnValue(500n);
+    (game.config as any).mockReturnValue({
+      trainGold: trainGoldSpy,
+    });
+    (trainExecution as any).tradeStopsVisited = vi.fn().mockReturnValue(3);
+    const station = new TrainStation(game, unit);
+
+    station.onTrainStop(trainExecution);
+
+    expect(trainGoldSpy).toHaveBeenCalledWith(
+      expect.any(String),
+      3,
+      expect.anything(),
     );
   });
 
   it("checks trade availability (same owner)", () => {
     const otherUnit = {
-      owner: jest.fn().mockReturnValue(unit.owner()),
+      owner: vi.fn().mockReturnValue(unit.owner()),
     } as any;
 
     const station = new TrainStation(game, unit);
@@ -107,7 +189,7 @@ describe("TrainStation", () => {
 
     expect(game.addUpdate).toHaveBeenCalledWith(
       expect.objectContaining({
-        isActive: false,
+        type: GameUpdateType.RailroadDestructionEvent,
       }),
     );
     expect(stationA.getRailroads().size).toBe(0);
@@ -125,5 +207,63 @@ describe("TrainStation", () => {
     const station = new TrainStation(game, unit);
     expect(station.tile()).toEqual({ x: 0, y: 0 });
     expect(station.isActive()).toBe(true);
+  });
+});
+
+describe("Config.trainGold trade stop penalty", () => {
+  let config: Config;
+  let mockPlayer: Player;
+
+  beforeEach(() => {
+    const gameConfig: GameConfig = {
+      gameMap: GameMapType.Asia,
+      gameMapSize: GameMapSize.Normal,
+      gameMode: GameMode.FFA,
+      gameType: GameType.Singleplayer,
+      difficulty: Difficulty.Medium,
+      nations: "default",
+      donateGold: false,
+      donateTroops: false,
+      bots: 0,
+      infiniteGold: false,
+      infiniteTroops: false,
+      instantBuild: false,
+      disableNavMesh: false,
+      randomSpawn: false,
+    };
+    config = new Config(gameConfig, new UserSettings(), false);
+    mockPlayer = { isLobbyCreator: () => false } as unknown as Player;
+  });
+
+  it("returns full base gold within free window (stops 0-9)", () => {
+    // first 10 stops (0-9) are free — no penalty
+    expect(config.trainGold("self", 0, mockPlayer)).toBe(10_000n);
+    expect(config.trainGold("self", 9, mockPlayer)).toBe(10_000n);
+  });
+
+  it("reduces gold by 5k per stop after the free window", () => {
+    // stop 10: effective = 10-9 = 1 -> 10k - 5k = 5k
+    expect(config.trainGold("self", 10, mockPlayer)).toBe(5_000n);
+  });
+
+  it("floors at 5k when penalty exceeds base gold", () => {
+    // stop 12: effective = 3 -> 10k - 15k -> floor at 5k
+    expect(config.trainGold("self", 12, mockPlayer)).toBe(5_000n);
+  });
+
+  it("floors at 5k for ally base even with heavy penalty", () => {
+    // ally base 35k, stop 20: effective = 11 -> penalty 55k -> floor at 5k
+    expect(config.trainGold("ally", 20, mockPlayer)).toBe(5_000n);
+  });
+
+  it("ally base gold reduces correctly after free window", () => {
+    // ally base 35k, stop 11: effective = 2 -> 35k - 10k = 25k
+    expect(config.trainGold("ally", 11, mockPlayer)).toBe(25_000n);
+  });
+
+  it("other/team base gold reduces correctly after free window", () => {
+    // other base 25k, stop 10: effective = 1 -> 25k - 5k = 20k
+    expect(config.trainGold("other", 10, mockPlayer)).toBe(20_000n);
+    expect(config.trainGold("team", 10, mockPlayer)).toBe(20_000n);
   });
 });

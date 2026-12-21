@@ -1,58 +1,47 @@
-import { Game, Player, Unit, UnitType } from "./Game";
-import { GameUpdateType, RailTile, RailType } from "./GameUpdates";
-import { GraphAdapter } from "../pathfinding/SerialAStar";
-import { PseudoRandom } from "../PseudoRandom";
-import { Railroad } from "./Railroad";
-import { TileRef } from "./GameMap";
+import { z } from "zod";
 import { TrainExecution } from "../execution/TrainExecution";
+import { PseudoRandom } from "../PseudoRandom";
+import type {
+  SnapshotReader,
+  SnapshotWriter,
+} from "../snapshot/SnapshotContext";
+import { snapshotType, zInt, zRef } from "../snapshot/SnapshotType";
+import { Game, Player, Unit, UnitType } from "./Game";
+import { TileRef } from "./GameMap";
+import { GameUpdateType } from "./GameUpdates";
+import { Railroad } from "./Railroad";
 
 /**
  * Handle train stops at various station types
  */
-type TrainStopHandler = {
+interface TrainStopHandler {
   onStop(mg: Game, station: TrainStation, trainExecution: TrainExecution): void;
-};
-
-/**
- * All stop handlers share the same logic for the time being
- * Behavior to be defined
- */
-class CityStopHandler implements TrainStopHandler {
-  onStop(
-    mg: Game,
-    station: TrainStation,
-    trainExecution: TrainExecution,
-  ): void {
-    const level = BigInt(station.unit.level() + 1);
-    const stationOwner = station.unit.owner();
-    const trainOwner = trainExecution.owner();
-    const isFriendly = stationOwner.isFriendly(trainOwner);
-    const goldBonus = mg.config().trainGold(isFriendly) * level;
-    // Share revenue with the station owner if it's not the current player
-    if (isFriendly) {
-      stationOwner.addGold(goldBonus, station.tile());
-    }
-    trainOwner.addGold(goldBonus, station.tile());
-  }
 }
 
-class PortStopHandler implements TrainStopHandler {
-  constructor(private readonly random: PseudoRandom) {}
+class TradeStationStopHandler implements TrainStopHandler {
   onStop(
     mg: Game,
     station: TrainStation,
     trainExecution: TrainExecution,
   ): void {
-    const level = BigInt(station.unit.level() + 1);
     const stationOwner = station.unit.owner();
     const trainOwner = trainExecution.owner();
-    const isFriendly = stationOwner.isFriendly(trainOwner);
-    const goldBonus = mg.config().trainGold(isFriendly) * level;
-
-    if (isFriendly) {
-      stationOwner.addGold(goldBonus, station.tile());
+    const gold = mg
+      .config()
+      .trainGold(
+        rel(trainOwner, stationOwner),
+        trainExecution.tradeStopsVisited(),
+        trainOwner,
+      );
+    // Share revenue with the station owner if it's not the current player
+    if (trainOwner !== stationOwner) {
+      stationOwner.addGold(gold, station.tile());
+      stationOwner.addTrainGold(gold);
+      mg.stats().trainExternalTrade(stationOwner, gold);
     }
-    trainOwner.addGold(goldBonus, station.tile());
+    trainOwner.addGold(gold, station.tile());
+    trainOwner.addTrainGold(gold);
+    mg.stats().trainSelfTrade(trainOwner, gold);
   }
 }
 
@@ -61,37 +50,29 @@ class FactoryStopHandler implements TrainStopHandler {
     mg: Game,
     station: TrainStation,
     trainExecution: TrainExecution,
-  ): void {
-    const stationOwner = station.unit.owner();
-    const trainOwner = trainExecution.owner();
-    const isFriendly = stationOwner.isFriendly(trainOwner);
-    const goldBonus = mg.config().trainGold(isFriendly);
-    // Share revenue with the station owner if it's not the current player
-    if (isFriendly) {
-      stationOwner.addGold(goldBonus, station.tile());
-    }
-    trainOwner.addGold(goldBonus, station.tile());
-  }
+  ): void {}
 }
 
 export function createTrainStopHandlers(
   random: PseudoRandom,
 ): Partial<Record<UnitType, TrainStopHandler>> {
   return {
-    [UnitType.City]: new CityStopHandler(),
-    [UnitType.Port]: new PortStopHandler(random),
+    [UnitType.City]: new TradeStationStopHandler(),
+    [UnitType.Port]: new TradeStationStopHandler(),
     [UnitType.Factory]: new FactoryStopHandler(),
   };
 }
 
 export class TrainStation {
-  private readonly stopHandlers: Partial<Record<UnitType, TrainStopHandler>> =
-    {};
+  id: number = -1; // assigned by StationManager
+  private stopHandlers: Partial<Record<UnitType, TrainStopHandler>> = {};
   private cluster: Cluster | null = null;
-  private readonly railroads: Set<Railroad> = new Set();
+  private railroads: Set<Railroad> = new Set();
+  // Quick lookup from neighboring station to connecting railroad
+  private railroadByNeighbor: Map<TrainStation, Railroad> = new Map();
 
   constructor(
-    private readonly mg: Game,
+    private mg: Game,
     public unit: Unit,
   ) {
     this.stopHandlers = createTrainStopHandlers(new PseudoRandom(mg.ticks()));
@@ -104,10 +85,19 @@ export class TrainStation {
 
   clearRailroads() {
     this.railroads.clear();
+    this.railroadByNeighbor.clear();
   }
 
   addRailroad(railRoad: Railroad) {
     this.railroads.add(railRoad);
+    const neighbor = railRoad.from === this ? railRoad.to : railRoad.from;
+    this.railroadByNeighbor.set(neighbor, railRoad);
+  }
+
+  removeRailroad(railRoad: Railroad) {
+    this.railroads.delete(railRoad);
+    const neighbor = railRoad.from === this ? railRoad.to : railRoad.from;
+    this.railroadByNeighbor.delete(neighbor);
   }
 
   removeNeighboringRails(station: TrainStation) {
@@ -115,16 +105,11 @@ export class TrainStation {
       (r) => r.from === station || r.to === station,
     );
     if (toRemove) {
-      const railTiles: RailTile[] = toRemove.tiles.map((tile) => ({
-        railType: RailType.VERTICAL,
-        tile,
-      }));
       this.mg.addUpdate({
-        isActive: false,
-        railTiles,
-        type: GameUpdateType.RailroadEvent,
+        type: GameUpdateType.RailroadDestructionEvent,
+        id: toRemove.id,
       });
-      this.railroads.delete(toRemove);
+      this.removeRailroad(toRemove);
     }
   }
 
@@ -152,7 +137,15 @@ export class TrainStation {
     return this.railroads;
   }
 
+  getRailroadTo(station: TrainStation): Railroad | null {
+    return this.railroadByNeighbor.get(station) ?? null;
+  }
+
   setCluster(cluster: Cluster | null) {
+    // Properly disconnect cluster if it's already set
+    if (this.cluster !== null && this.cluster !== cluster) {
+      this.cluster.removeStation(this);
+    }
     this.cluster = cluster;
   }
 
@@ -167,36 +160,58 @@ export class TrainStation {
       handler.onStop(this.mg, this, trainExecution);
     }
   }
+
+  snapshot(w: SnapshotWriter): TrainStationState {
+    return {
+      id: this.id,
+      unit: w.unit(this.unit),
+      cluster: this.cluster ? w.cluster(this.cluster) : null,
+      railroads: [...this.railroads].map((r) => w.railroad(r)),
+      railroadByNeighbor: [...this.railroadByNeighbor].map(([s, r]) => [
+        w.station(s),
+        w.railroad(r),
+      ]),
+    };
+  }
+
+  /** Fills a prototype-only shell; see RestorableExecution.restoreSnapshot. */
+  restoreSnapshot(s: TrainStationState, r: SnapshotReader): void {
+    this.mg = r.game;
+    this.id = s.id;
+    this.unit = r.unit(s.unit);
+    this.stopHandlers = createTrainStopHandlers(new PseudoRandom(0));
+    this.cluster = s.cluster !== null ? r.cluster(s.cluster) : null;
+    this.railroads = new Set(s.railroads.map((i) => r.railroad(i)));
+    this.railroadByNeighbor = new Map(
+      s.railroadByNeighbor.map(([st, rr]) => [r.station(st), r.railroad(rr)]),
+    );
+  }
 }
 
-/**
- * Make the trainstation usable with A*
- */
-export class TrainStationMapAdapter implements GraphAdapter<TrainStation> {
-  constructor(private readonly game: Game) {}
-
-  neighbors(node: TrainStation): TrainStation[] {
-    return node.neighbors();
-  }
-
-  cost(node: TrainStation): number {
-    return 1;
-  }
-
-  position(node: TrainStation): { x: number; y: number } {
-    return { x: this.game.x(node.tile()), y: this.game.y(node.tile()) };
-  }
-
-  isTraversable(from: TrainStation, to: TrainStation): boolean {
-    return true;
-  }
-}
+export const TrainStationSnapshot = snapshotType({
+  name: "TrainStation",
+  version: 1,
+  schema: z.object({
+    id: zInt(),
+    unit: zRef(),
+    cluster: zRef().nullable(),
+    railroads: z.array(zRef()),
+    railroadByNeighbor: z.array(z.tuple([zRef(), zRef()])),
+  }),
+});
+export type TrainStationState = z.infer<typeof TrainStationSnapshot.schema>;
 
 /**
  * Cluster of connected stations
  */
 export class Cluster {
   public stations: Set<TrainStation> = new Set();
+  private tradeStations: Set<TrainStation> = new Set();
+
+  private isTradeStation(station: TrainStation): boolean {
+    const type = station.unit.type();
+    return type === UnitType.City || type === UnitType.Port;
+  }
 
   has(station: TrainStation) {
     return this.stations.has(station);
@@ -204,11 +219,15 @@ export class Cluster {
 
   addStation(station: TrainStation) {
     this.stations.add(station);
+    if (this.isTradeStation(station)) {
+      this.tradeStations.add(station);
+    }
     station.setCluster(this);
   }
 
   removeStation(station: TrainStation) {
     this.stations.delete(station);
+    this.tradeStations.delete(station);
   }
 
   addStations(stations: Set<TrainStation>) {
@@ -223,9 +242,38 @@ export class Cluster {
     }
   }
 
+  hasAnyTradeDestination(player: Player): boolean {
+    for (const station of this.tradeStations) {
+      if (station.tradeAvailable(player)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  randomTradeDestination(
+    player: Player,
+    random: PseudoRandom,
+  ): TrainStation | null {
+    let selected: TrainStation | null = null;
+    let eligibleSeen = 0;
+
+    for (const station of this.tradeStations) {
+      if (!station.tradeAvailable(player)) continue;
+      eligibleSeen++;
+
+      // Reservoir sampling: keep each eligible station with probability 1/eligibleSeen.
+      if (random.nextInt(0, eligibleSeen) === 0) {
+        selected = station;
+      }
+    }
+
+    return selected;
+  }
+
   availableForTrade(player: Player): Set<TrainStation> {
     const tradingStations = new Set<TrainStation>();
-    for (const station of this.stations) {
+    for (const station of this.tradeStations) {
       if (station.tradeAvailable(player)) {
         tradingStations.add(station);
       }
@@ -239,5 +287,45 @@ export class Cluster {
 
   clear() {
     this.stations.clear();
+    this.tradeStations.clear();
   }
+
+  snapshot(w: SnapshotWriter): ClusterState {
+    return {
+      stations: [...this.stations].map((s) => w.station(s)),
+      tradeStations: [...this.tradeStations].map((s) => w.station(s)),
+    };
+  }
+
+  /** Fills a prototype-only shell; see RestorableExecution.restoreSnapshot. */
+  restoreSnapshot(s: ClusterState, r: SnapshotReader): void {
+    this.stations = new Set(s.stations.map((i) => r.station(i)));
+    this.tradeStations = new Set(s.tradeStations.map((i) => r.station(i)));
+  }
+}
+
+export const ClusterSnapshot = snapshotType({
+  name: "Cluster",
+  version: 1,
+  schema: z.object({
+    stations: z.array(zRef()),
+    tradeStations: z.array(zRef()),
+  }),
+});
+export type ClusterState = z.infer<typeof ClusterSnapshot.schema>;
+
+function rel(
+  player: Player,
+  other: Player,
+): "self" | "team" | "ally" | "other" {
+  if (player === other) {
+    return "self";
+  }
+  if (player.isOnSameTeam(other)) {
+    return "team";
+  }
+  if (player.isAlliedWith(other)) {
+    return "ally";
+  }
+  return "other";
 }

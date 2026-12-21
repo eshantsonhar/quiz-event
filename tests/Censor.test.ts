@@ -1,86 +1,19 @@
-// Mocking the obscenity library to control its behavior in tests.
-jest.mock("obscenity", () => {
-  return {
-    RegExpMatcher: class {
-      private readonly dummy: string[] = ["foo", "bar", "leet", "code"];
-      constructor(_opts: any) {}
-      hasMatch(input: string): boolean {
-        const lower = input.toLowerCase();
-        const decoded = lower
-          .replace(/4/g, "a")
-          .replace(/3/g, "e")
-          .replace(/1/g, "i")
-          .replace(/0/g, "o")
-          .replace(/5/g, "s")
-          .replace(/7/g, "t");
-        return this.dummy.some((token) => decoded.includes(token));
-      }
-    },
-    collapseDuplicatesTransformer: () => ({}),
-    englishRecommendedTransformers: {},
-    englishDataset: { build: () => ({}) },
-    resolveConfusablesTransformer: () => ({}),
-    resolveLeetSpeakTransformer: () => ({}),
-    skipNonAlphabeticTransformer: () => ({}),
-  };
-});
-
 // Mocks the output of translation functions to return predictable values.
-jest.mock("../src/client/Utils", () => ({
+vi.mock("../src/client/Utils", () => ({
   translateText: (key: string, vars?: any) =>
     vars ? `${key}:${JSON.stringify(vars)}` : key,
 }));
 
 import {
+  MAX_ACCOUNT_USERNAME_LENGTH,
+  MAX_CLAN_TAG_LENGTH,
   MAX_USERNAME_LENGTH,
-  MIN_USERNAME_LENGTH,
-  fixProfaneUsername,
-  isProfaneUsername,
-  sanitizeUsername,
+  validateAccountUsername,
+  validateClanTag,
   validateUsername,
 } from "../src/core/validations/username";
 
 describe("username.ts functions", () => {
-  const shadowNames = [
-    "NicePeopleOnly",
-    "BeKindPlz",
-    "LearningManners",
-    "StayClassy",
-    "BeNicer",
-    "NeedHugs",
-    "MakeFriends",
-  ];
-
-  describe("isProfaneUsername & fixProfaneUsername with leet decoding (mocked)", () => {
-    test.each([
-      { username: "l33t", profane: true }, // decodes to "leet"
-      { username: "L33T", profane: true },
-      { username: "l33tc0de", profane: true }, // decodes to "leetcode", contains "leet" and "code"
-      { username: "L33TC0DE", profane: true },
-      { username: "foo123", profane: true }, // contains "foo"
-      { username: "b4r", profane: true }, // decodes to "bar"
-      { username: "safeName", profane: false },
-      { username: "s4f3", profane: false }, // decodes to "safe" but "safe" not in dummy list
-    ])('isProfaneUsername("%s") → %s', ({ username, profane }) => {
-      expect(isProfaneUsername(username)).toBe(profane);
-    });
-
-    test.each([
-      { username: "safeName" },
-      { username: "l33t" },
-      { username: "b4rUser" },
-    ])('fixProfaneUsername("%s") behavior', ({ username }) => {
-      const profane = isProfaneUsername(username);
-      const fixed = fixProfaneUsername(username);
-      if (!profane) {
-        expect(fixed).toBe(username);
-      } else {
-        // When profane: result should be one of shadowNames
-        expect(shadowNames).toContain(fixed);
-      }
-    });
-  });
-
   describe("validateUsername", () => {
     test("rejects non-string", () => {
       // @ts-expect-error: Testing non-string input to validateUsername on purpose
@@ -105,30 +38,83 @@ describe("username.ts functions", () => {
       const res = validateUsername("Good_Name123");
       expect(res.isValid).toBe(true);
     });
-    test("accepts allowed Unicode like 🐈 or ü", () => {
-      const res = validateUsername("Cat🐈Üser");
+    test("accepts allowed Unicode like ü", () => {
+      const res = validateUsername("Üser");
       expect(res.isValid).toBe(true);
     });
   });
 
-  describe("sanitizeUsername", () => {
-    test.each([
-      { input: "GoodName", expected: "GoodName" },
-      { input: "a!", expected: "axx" },
-      { input: "a$%b", expected: "abx" },
-      {
-        input: "abc".repeat(10),
-        expected: "abc"
-          .repeat(Math.floor(MAX_USERNAME_LENGTH / 3))
-          .slice(0, MAX_USERNAME_LENGTH),
-      },
-      { input: "", expected: "xxx" },
-      { input: "Ünicode🐈Test!", expected: "Ünicode🐈Test" },
-    ])('sanitizeUsername("%s") → "%s"', ({ input, expected }) => {
-      const out = sanitizeUsername(input);
-      expect(out).toBe(expected);
-      expect(out.length).toBeGreaterThanOrEqual(MIN_USERNAME_LENGTH);
-      expect(out.length).toBeLessThanOrEqual(MAX_USERNAME_LENGTH);
+  describe("validateAccountUsername", () => {
+    test("rejects too short", () => {
+      const res = validateAccountUsername("ab");
+      expect(res.isValid).toBe(false);
+      expect(res.error).toContain("username.too_short");
+    });
+
+    test("rejects too long", () => {
+      const res = validateAccountUsername(
+        "a".repeat(MAX_ACCOUNT_USERNAME_LENGTH + 1),
+      );
+      expect(res.isValid).toBe(false);
+      expect(res.error).toContain("username.too_long");
+    });
+
+    test("rejects dots (the dot separates base from suffix)", () => {
+      const res = validateAccountUsername("bob.4821");
+      expect(res.isValid).toBe(false);
+      expect(res.error).toBe("username.account_invalid_chars");
+    });
+
+    test("rejects unicode", () => {
+      expect(validateAccountUsername("Üser").isValid).toBe(false);
+    });
+
+    test("accepts letters, digits, underscore, and hyphen", () => {
+      expect(validateAccountUsername("Good_Name-123").isValid).toBe(true);
+    });
+
+    test("accepts single interior spaces", () => {
+      expect(validateAccountUsername("bob smith").isValid).toBe(true);
+      expect(validateAccountUsername("a b c").isValid).toBe(true);
+    });
+
+    test("rejects consecutive spaces", () => {
+      expect(validateAccountUsername("bob  smith").isValid).toBe(false);
+    });
+
+    test("trims before validating length", () => {
+      expect(validateAccountUsername("  bob  ").isValid).toBe(true);
+      expect(validateAccountUsername("  ab  ").isValid).toBe(false);
+    });
+  });
+
+  describe("validateClanTag", () => {
+    test("accepts empty clan tag", () => {
+      const res = validateClanTag("");
+      expect(res.isValid).toBe(true);
+    });
+
+    test("rejects too short clan tag", () => {
+      const res = validateClanTag("A");
+      expect(res.isValid).toBe(false);
+      expect(res.error).toBe("username.tag_too_short");
+    });
+
+    test("rejects invalid clan tag characters", () => {
+      const res = validateClanTag("A!");
+      expect(res.isValid).toBe(false);
+      expect(res.error).toBe("username.tag_invalid_chars");
+    });
+
+    test("rejects too long clan tag", () => {
+      const res = validateClanTag("A".repeat(MAX_CLAN_TAG_LENGTH + 1));
+      expect(res.isValid).toBe(false);
+      expect(res.error).toBe("username.tag_too_long");
+    });
+
+    test("accepts valid clan tag", () => {
+      const res = validateClanTag("AB12");
+      expect(res.isValid).toBe(true);
     });
   });
 });

@@ -1,19 +1,27 @@
-import { Execution, Game, Unit } from "../game/Game";
-import { PseudoRandom } from "../PseudoRandom";
-import { TrainExecution } from "./TrainExecution";
+import { z } from "zod";
+import { Execution, Game, Unit, UnitType } from "../game/Game";
 import { TrainStation } from "../game/TrainStation";
+import { PseudoRandom } from "../PseudoRandom";
+import { execSnapshotType } from "../snapshot/ExecutionSnapshot";
+import type {
+  ExecRecord,
+  SnapshotReader,
+  SnapshotWriter,
+} from "../snapshot/SnapshotContext";
+import { zInt, zRandom, zRef } from "../snapshot/SnapshotType";
+import { TrainExecution } from "./TrainExecution";
 
 export class TrainStationExecution implements Execution {
-  private mg: Game | undefined;
-  private active = true;
-  private random: PseudoRandom | undefined;
+  private mg: Game;
+  private active: boolean = true;
+  private random: PseudoRandom;
   private station: TrainStation | null = null;
-  private readonly numCars = 5;
-  private lastSpawnTick = 0;
-  private readonly ticksCooldown = 10; // Minimum cooldown between two trains
+  private numCars: number = 5;
+  private lastSpawnTick: number = 0;
+  private ticksCooldown: number = 10; // Minimum cooldown between two trains
   constructor(
-    private readonly unit: Unit,
-    private readonly spawnTrains?: boolean, // If set, the station will spawn trains
+    private unit: Unit,
+    private spawnTrains?: boolean, // If set, the station will spawn trains
   ) {
     this.unit.setTrainStation(true);
   }
@@ -45,14 +53,19 @@ export class TrainStationExecution implements Execution {
       this.active = false;
       return;
     }
-    this.spawnTrain(this.station, ticks);
+    if (this.spawnTrains) {
+      this.spawnTrain(this.station, ticks);
+    }
   }
 
-  private shouldSpawnTrain(clusterSize: number): boolean {
-    if (this.mg === undefined) throw new Error("Not initialized");
-    if (this.random === undefined) throw new Error("Not initialized");
-    const spawnRate = this.mg.config().trainSpawnRate(clusterSize);
-    for (let i = 0; i < this.unit.level(); i++) {
+  private shouldSpawnTrain(): boolean {
+    const spawnRate = this.mg
+      .config()
+      .trainSpawnRate(
+        this.unit.owner().unitCount(UnitType.Factory),
+        this.mg.unitCount(UnitType.Train),
+      );
+    for (let i = 0; i < this.unit!.level(); i++) {
       if (this.random.chance(spawnRate)) {
         return true;
       }
@@ -69,33 +82,80 @@ export class TrainStationExecution implements Execution {
     if (cluster === null) {
       return;
     }
-    const availableForTrade = cluster.availableForTrade(this.unit.owner());
-    if (availableForTrade.size === 0) {
+    const owner = this.unit.owner();
+    if (!cluster.hasAnyTradeDestination(owner)) {
       return;
     }
-    if (!this.shouldSpawnTrain(availableForTrade.size)) {
+    if (!this.shouldSpawnTrain()) {
       return;
     }
 
     // Pick a destination randomly.
     // Could be improved to pick a lucrative trip
-    const destination: TrainStation =
-      this.random.randFromSet(availableForTrade);
-    if (destination !== station) {
-      this.mg.addExecution(
-        new TrainExecution(
-          this.mg.railNetwork(),
-          this.unit.owner(),
-          station,
-          destination,
-          this.numCars,
-        ),
-      );
-      this.lastSpawnTick = currentTick;
-    }
+    const destination = cluster.randomTradeDestination(owner, this.random);
+    if (destination === null) return;
+    if (destination === station) return;
+
+    this.mg.addExecution(
+      new TrainExecution(
+        this.mg.railNetwork(),
+        owner,
+        station,
+        destination,
+        this.numCars,
+      ),
+    );
+    this.lastSpawnTick = currentTick;
   }
 
   activeDuringSpawnPhase(): boolean {
     return false;
   }
+
+  snapshot(w: SnapshotWriter): ExecRecord {
+    return TrainStationExecutionSnapshot.write({
+      active: this.active,
+      initialized: this.mg !== undefined,
+      unit: w.unit(this.unit),
+      spawnTrains: this.spawnTrains,
+      // Only created by init, and only for stations that spawn trains.
+      random: this.random === undefined ? null : w.random(this.random),
+      station: this.station === null ? null : w.station(this.station),
+      numCars: this.numCars,
+      lastSpawnTick: this.lastSpawnTick,
+      ticksCooldown: this.ticksCooldown,
+    });
+  }
+
+  restoreSnapshot(s: TrainStationExecState, r: SnapshotReader): void {
+    this.active = s.active;
+    if (s.initialized) this.mg = r.game;
+    this.unit = r.unit(s.unit);
+    this.spawnTrains = s.spawnTrains;
+    if (s.random !== null) this.random = r.random(s.random);
+    this.station = s.station === null ? null : r.station(s.station);
+    this.numCars = s.numCars;
+    this.lastSpawnTick = s.lastSpawnTick;
+    this.ticksCooldown = s.ticksCooldown;
+  }
 }
+
+const TrainStationExecStateSchema = z.object({
+  active: z.boolean(),
+  initialized: z.boolean(),
+  unit: zRef(),
+  spawnTrains: z.boolean().optional(),
+  random: zRandom().nullable(),
+  station: zRef().nullable(),
+  numCars: zInt(),
+  lastSpawnTick: zInt(),
+  ticksCooldown: zInt(),
+});
+type TrainStationExecState = z.infer<typeof TrainStationExecStateSchema>;
+
+export const TrainStationExecutionSnapshot = execSnapshotType({
+  name: "TrainStation",
+  version: 1,
+  schema: TrainStationExecStateSchema,
+  cls: () => TrainStationExecution,
+});

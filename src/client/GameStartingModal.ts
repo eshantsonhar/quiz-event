@@ -1,4 +1,4 @@
-import { LitElement, css, html } from "lit";
+import { LitElement, html } from "lit";
 import { customElement, state } from "lit/decorators.js";
 import { translateText } from "./Utils";
 
@@ -7,90 +7,43 @@ export class GameStartingModal extends LitElement {
   @state()
   isVisible = false;
 
-  static styles = css`
-    .modal {
-      display: none;
-      position: fixed;
-      top: 50%;
-      left: 50%;
-      transform: translate(-50%, -50%);
-      background-color: rgba(30, 30, 30, 0.7);
-      padding: 25px;
-      border-radius: 10px;
-      z-index: 9999;
-      box-shadow: 0 0 20px rgba(0, 0, 0, 0.5);
-      backdrop-filter: blur(5px);
-      color: white;
-      width: 300px;
-      text-align: center;
-      transition:
-        opacity 0.3s ease-in-out,
-        visibility 0.3s ease-in-out;
-    }
-
-    .modal.visible {
-      display: block;
-      animation: fadeIn 0.3s ease-out;
-    }
-
-    @keyframes fadeIn {
-      from {
-        opacity: 0;
-        transform: translate(-50%, -48%);
-      }
-      to {
-        opacity: 1;
-        transform: translate(-50%, -50%);
-      }
-    }
-
-    .modal h2 {
-      margin-bottom: 15px;
-      font-size: 22px;
-      color: white;
-    }
-
-    .modal p {
-      margin-bottom: 20px;
-      background-color: rgba(0, 0, 0, 0.3);
-      padding: 10px;
-      border-radius: 5px;
-    }
-
-    .button-container {
-      display: flex;
-      justify-content: center;
-      gap: 10px;
-    }
-
-    .modal button {
-      padding: 12px;
-      font-size: 16px;
-      cursor: pointer;
-      background: rgba(255, 100, 100, 0.7);
-      color: white;
-      border: none;
-      border-radius: 5px;
-      transition:
-        background-color 0.2s ease,
-        transform 0.1s ease;
-    }
-
-    .modal button:hover {
-      background: rgba(255, 100, 100, 0.9);
-      transform: translateY(-1px);
-    }
-
-    .modal button:active {
-      transform: translateY(1px);
-    }
-  `;
+  createRenderRoot() {
+    return this;
+  }
 
   render() {
+    const isVisible = this.isVisible;
     return html`
-      <div class="modal ${this.isVisible ? "visible" : ""}">
-        <h2>${translateText("game_starting_modal.title")}</h2>
-        <p>${translateText("game_starting_modal.desc")}</p>
+      <div
+        class="fixed inset-0 bg-black/30 backdrop-blur-[4px] z-[9998] transition-all duration-300 ${isVisible
+          ? "opacity-100 visible"
+          : "opacity-0 invisible"}"
+      ></div>
+      <div
+        class="fixed top-1/2 left-1/2 bg-zinc-900/90 backdrop-blur-md border border-white/10 p-6 rounded-2xl z-[9999] shadow-2xl text-white w-[400px] text-center transition-all duration-300 -translate-x-1/2 ${isVisible
+          ? "opacity-100 visible -translate-y-1/2"
+          : "opacity-0 invisible -translate-y-[48%]"}"
+      >
+        <div
+          class="text-base font-medium tracking-wider uppercase text-white/40 mb-3"
+        >
+          ${translateText("main.copyright")}
+        </div>
+        <a
+          href="https://github.com/openfrontio/OpenFrontIO/blob/main/CREDITS.md"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="block mb-4 text-lg font-medium tracking-wider uppercase text-malibu-blue no-underline transition-colors duration-200 hover:text-aquarius"
+          >${translateText("game_starting_modal.credits")}</a
+        >
+        <p class="text-base text-white/40 mb-4">
+          ${translateText("game_starting_modal.code_license")}
+        </p>
+        <p
+          class="text-xl font-medium tracking-wider text-white bg-white/5 border border-white/10 px-4 py-3 rounded-xl"
+        >
+          ${translateText("game_starting_modal.title")}
+        </p>
       </div>
     `;
   }

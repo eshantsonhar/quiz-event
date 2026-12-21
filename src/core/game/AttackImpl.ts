@@ -1,7 +1,20 @@
-import { Attack, Cell, Player, TerraNullius } from "./Game";
+import { z } from "zod";
+import type {
+  SnapshotReader,
+  SnapshotWriter,
+} from "../snapshot/SnapshotContext";
+import {
+  snapshotType,
+  zInt,
+  zNum,
+  zPlayerRef,
+  zTile,
+  zTiles,
+} from "../snapshot/SnapshotType";
+import { Attack, Player, TerraNullius } from "./Game";
 import { GameImpl } from "./GameImpl";
-import { PlayerImpl } from "./PlayerImpl";
 import { TileRef } from "./GameMap";
+import { PlayerImpl } from "./PlayerImpl";
 
 export class AttackImpl implements Attack {
   private _isActive = true;
@@ -10,13 +23,13 @@ export class AttackImpl implements Attack {
   public _retreated = false;
 
   constructor(
-    private readonly _id: string,
-    private readonly _target: Player | TerraNullius,
-    private readonly _attacker: Player,
+    private _id: string,
+    private _target: Player | TerraNullius,
+    private _attacker: Player,
     private _troops: number,
-    private readonly _sourceTile: TileRef | null,
-    private readonly _border: Set<number>,
-    private readonly _mg: GameImpl,
+    private _sourceTile: TileRef | null,
+    private _border: Set<number>,
+    private _mg: GameImpl,
   ) {}
 
   sourceTile(): TileRef | null {
@@ -33,7 +46,7 @@ export class AttackImpl implements Attack {
     return this._troops;
   }
   setTroops(troops: number) {
-    this._troops = troops;
+    this._troops = Math.max(0, troops);
   }
 
   isActive() {
@@ -97,29 +110,137 @@ export class AttackImpl implements Attack {
     }
   }
 
-  averagePosition(): Cell | null {
+  // Returns the top 2 clustered positions of the attack's border.
+  // If the second cluster is too small, only returns the largest one.
+  clusteredPositions(): TileRef[] {
     if (this._borderSize === 0) {
-      if (this.sourceTile() === null) {
-        // No border tiles and no source tile—return a default position or throw an error
-        return null;
-      }
-      // No border tiles yet—use the source tile's location
       const tile = this.sourceTile();
-      if (tile === null) return null;
-      return new Cell(this._mg.map().x(tile), this._mg.map().y(tile));
+      return tile !== null ? [tile] : [];
+    }
+    return this.clusterBorderTiles(30, 2);
+  }
+
+  // Partitions the attack's border tiles into disconnected segments using BFS,
+  // then returns one representative tile per segment.
+  //
+  // Border tiles naturally fragment when fighting across non-contiguous
+  // territory (e.g. islands, chokepoints).
+  //
+  // Results are sorted largest-first, small clusters below minSize are
+  // dropped (the largest is always kept as a fallback), and the list is capped
+  // at maxClusters to avoid label clutter on heavily fragmented borders.
+  private clusterBorderTiles(minSize: number, maxClusters: number): TileRef[] {
+    const map = this._mg.map();
+    const visited = new Set<TileRef>();
+    const clusters: { tile: TileRef; size: number }[] = [];
+
+    for (const startTile of this._border) {
+      if (visited.has(startTile)) continue;
+
+      const queue: TileRef[] = [startTile];
+      visited.add(startTile);
+      let qi = 0;
+      let sumX = 0;
+      let sumY = 0;
+      let count = 0;
+
+      while (qi < queue.length) {
+        const t = queue[qi++];
+        sumX += map.x(t);
+        sumY += map.y(t);
+        count++;
+
+        this._mg.forEachNeighborWithDiag(t, (neighbor) => {
+          if (this._border.has(neighbor) && !visited.has(neighbor)) {
+            visited.add(neighbor);
+            queue.push(neighbor);
+          }
+        });
+      }
+
+      // The centroid (sumX/count, sumY/count) may not be a real border tile,
+      // so we pick whichever tile in the cluster is closest to it. This ensures
+      // the representative always sits on an actual front-line tile.
+      const cx = sumX / count;
+      const cy = sumY / count;
+      let best = queue[0];
+      let bestDist = Infinity;
+      for (const t of queue) {
+        const dx = map.x(t) - cx;
+        const dy = map.y(t) - cy;
+        const dist = dx * dx + dy * dy;
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = t;
+        }
+      }
+      clusters.push({ tile: best, size: count });
     }
 
-    let averageX = 0;
-    let averageY = 0;
+    clusters.sort((a, b) => b.size - a.size);
 
-    for (const t of this._border) {
-      averageX += this._mg.map().x(t);
-      averageY += this._mg.map().y(t);
+    switch (clusters.length) {
+      case 0:
+        return [];
+      case 1:
+        // If there's only one cluster, return it even if it's smaller than minSize.
+        return [clusters[0].tile];
+      default: {
+        const significant = clusters.filter((c) => c.size >= minSize);
+        if (significant.length === 0) {
+          // Always keep at least the largest cluster even if it falls below minSize.
+          return [clusters[0].tile];
+        }
+        return significant.slice(0, maxClusters).map((c) => c.tile);
+      }
     }
+  }
 
-    averageX = averageX / this._borderSize;
-    averageY = averageY / this._borderSize;
+  snapshot(w: SnapshotWriter): AttackState {
+    return {
+      id: this._id,
+      target: w.owner(this._target),
+      attacker: w.player(this._attacker),
+      troops: this._troops,
+      sourceTile: this._sourceTile,
+      border: w.tiles(this._border),
+      borderSize: this._borderSize,
+      isActive: this._isActive,
+      retreating: this._retreating,
+      retreated: this._retreated,
+    };
+  }
 
-    return new Cell(averageX, averageY);
+  /** Fills a prototype-only shell; see RestorableExecution.restoreSnapshot. */
+  restoreSnapshot(s: AttackState, r: SnapshotReader): void {
+    this._mg = r.game;
+    this._id = s.id;
+    this._target = r.owner(s.target);
+    this._attacker = r.player(s.attacker);
+    this._troops = s.troops;
+    this._sourceTile = s.sourceTile;
+    this._border = new Set(s.border);
+    this._borderSize = s.borderSize;
+    this._isActive = s.isActive;
+    this._retreating = s.retreating;
+    this._retreated = s.retreated;
   }
 }
+
+export const AttackSnapshot = snapshotType({
+  name: "Attack",
+  version: 1,
+  schema: z.object({
+    id: z.string(),
+    target: zPlayerRef(),
+    attacker: zPlayerRef(),
+    troops: zNum(),
+    sourceTile: zTile().nullable(),
+    border: zTiles(),
+    borderSize: zInt(),
+    isActive: z.boolean(),
+    retreating: z.boolean(),
+    retreated: z.boolean(),
+  }),
+});
+export type AttackState = z.infer<typeof AttackSnapshot.schema>;

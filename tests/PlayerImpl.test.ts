@@ -13,24 +13,17 @@ let other: Player;
 
 describe("PlayerImpl", () => {
   beforeEach(async () => {
-    game = await setup(
-      "plains",
-      {
-        instantBuild: true,
-      },
-      [
-        new PlayerInfo("player", PlayerType.Human, null, "player_id"),
-        new PlayerInfo("other", PlayerType.Human, null, "other_id"),
-      ],
-    );
-
-    while (game.inSpawnPhase()) {
-      game.executeNextTick();
-    }
+    game = await setup("plains", { instantBuild: true }, [
+      new PlayerInfo("player", PlayerType.Human, null, "player_id"),
+      new PlayerInfo("other", PlayerType.Human, null, "other_id"),
+    ]);
 
     player = game.player("player_id");
-    player.addGold(BigInt(1000000));
     other = game.player("other_id");
+
+    player.conquer(game.ref(0, 0));
+    other.conquer(game.ref(50, 50));
+    player.addGold(BigInt(1000000));
 
     game.config().structureMinDist = () => 10;
   });
@@ -83,20 +76,63 @@ describe("PlayerImpl", () => {
     expect(cityToUpgrade).toBe(false);
   });
 
-  test("Destination ports chances scale with level", () => {
-    game.config().proximityBonusPortsNb = () => 0;
+  describe("units() type filtering", () => {
+    beforeEach(() => {
+      player.buildUnit(UnitType.City, game.ref(0, 0), {});
+      player.buildUnit(UnitType.DefensePost, game.ref(11, 0), {});
+      player.buildUnit(UnitType.City, game.ref(0, 11), {});
+      player.buildUnit(UnitType.MissileSilo, game.ref(11, 11), {});
+    });
 
-    player.conquer(game.ref(10, 10));
-    const playerPort = player.buildUnit(UnitType.Port, game.ref(10, 10), {});
+    // Reference implementation: filter _units preserving insertion order.
+    function expected(...types: UnitType[]) {
+      const ts = new Set(types);
+      return player.units().filter((u) => ts.has(u.type()));
+    }
 
-    other.conquer(game.ref(0, 0));
-    const otherPort = other.buildUnit(UnitType.Port, game.ref(0, 0), {});
-    otherPort.increaseLevel();
-    otherPort.increaseLevel();
+    test("single type returns matching units in insertion order", () => {
+      expect(player.units(UnitType.City)).toEqual(expected(UnitType.City));
+      expect(player.units(UnitType.City)).toHaveLength(2);
+    });
 
-    const ports = player.tradingPorts(playerPort);
+    test("returns a fresh array, not the internal or shared buffer", () => {
+      const a = player.units(UnitType.City);
+      const b = player.units(UnitType.City);
+      expect(a).not.toBe(b);
+      expect(a).not.toBe(player.units());
+      // Mutating one result must not affect a later query.
+      a.length = 0;
+      expect(player.units(UnitType.City)).toHaveLength(2);
+    });
 
-    expect(ports).toHaveLength(3);
+    test("two and three types return the union in insertion order", () => {
+      expect(player.units(UnitType.City, UnitType.MissileSilo)).toEqual(
+        expected(UnitType.City, UnitType.MissileSilo),
+      );
+      expect(
+        player.units(UnitType.City, UnitType.DefensePost, UnitType.MissileSilo),
+      ).toEqual(
+        expected(UnitType.City, UnitType.DefensePost, UnitType.MissileSilo),
+      );
+      // Duplicate types don't duplicate results.
+      expect(player.units(UnitType.City, UnitType.City)).toEqual(
+        expected(UnitType.City),
+      );
+    });
+
+    test("array of types (Set path) and no match", () => {
+      expect(
+        player.units([
+          UnitType.City,
+          UnitType.DefensePost,
+          UnitType.MissileSilo,
+          UnitType.Port,
+        ]),
+      ).toEqual(
+        expected(UnitType.City, UnitType.DefensePost, UnitType.MissileSilo),
+      );
+      expect(player.units(UnitType.Port)).toEqual([]);
+    });
   });
 
   test("Can't send alliance requests when dead", () => {
@@ -106,5 +142,31 @@ describe("PlayerImpl", () => {
       player.conquer(tile);
     }
     expect(other.canSendAllianceRequest(player)).toBe(false);
+  });
+
+  describe("tiles()", () => {
+    test("returns a live view that reflects later ownership changes", () => {
+      const tiles = player.tiles();
+      const sizeBefore = tiles.size;
+      const tile = game.ref(5, 5);
+      player.conquer(tile);
+      expect(tiles.has(tile)).toBe(true);
+      expect(tiles.size).toBe(sizeBefore + 1);
+    });
+
+    test("every tile is visited when relinquishing during iteration", () => {
+      player.conquer(game.ref(1, 0));
+      player.conquer(game.ref(2, 0));
+      const owned = player.numTilesOwned();
+      expect(owned).toBeGreaterThan(1);
+      // SpawnExecution relinquishes all tiles while iterating tiles().
+      let visited = 0;
+      player.tiles().forEach((t) => {
+        visited++;
+        player.relinquish(t);
+      });
+      expect(visited).toBe(owned);
+      expect(player.numTilesOwned()).toBe(0);
+    });
   });
 });

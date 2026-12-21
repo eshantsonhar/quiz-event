@@ -1,3 +1,6 @@
+import { AttackExecution } from "../src/core/execution/AttackExecution";
+import { SpawnExecution } from "../src/core/execution/SpawnExecution";
+import { TransportShipExecution } from "../src/core/execution/TransportShipExecution";
 import {
   Game,
   Player,
@@ -5,24 +8,29 @@ import {
   PlayerType,
   UnitType,
 } from "../src/core/game/Game";
-import { AttackExecution } from "../src/core/execution/AttackExecution";
-import { SpawnExecution } from "../src/core/execution/SpawnExecution";
-import { TestConfig } from "./util/TestConfig";
 import { TileRef } from "../src/core/game/GameMap";
-import { TransportShipExecution } from "../src/core/execution/TransportShipExecution";
-import { constructionExecution } from "./util/utils";
+import { GameUpdateType, UnitUpdate } from "../src/core/game/GameUpdates";
+import { GameID } from "../src/core/Schemas";
 import { setup } from "./util/Setup";
+import { TestConfig } from "./util/TestConfig";
+import { constructionExecution } from "./util/utils";
 
 let game: Game;
+const gameID: GameID = "game_id";
 let attacker: Player;
 let defender: Player;
 let defenderSpawn: TileRef;
 let attackerSpawn: TileRef;
 
-function sendBoat(target: TileRef, source: TileRef, troops: number) {
-  game.addExecution(
-    new TransportShipExecution(defender, null, target, troops, source),
-  );
+function sendBoat(target: TileRef, troops: number) {
+  game.addExecution(new TransportShipExecution(defender, target, troops));
+}
+
+const immunityPhaseTicks = 10;
+function waitForImmunityToEnd() {
+  for (let i = 0; i < immunityPhaseTicks + 1; i++) {
+    game.executeNextTick();
+  }
 }
 
 describe("Attack", () => {
@@ -51,13 +59,19 @@ describe("Attack", () => {
     attackerSpawn = game.ref(0, 10);
 
     game.addExecution(
-      new SpawnExecution(game.player(attackerInfo.id).info(), attackerSpawn),
-      new SpawnExecution(game.player(defenderInfo.id).info(), defenderSpawn),
+      new SpawnExecution(
+        gameID,
+        game.player(attackerInfo.id).info(),
+        attackerSpawn,
+      ),
+      new SpawnExecution(
+        gameID,
+        game.player(defenderInfo.id).info(),
+        defenderSpawn,
+      ),
     );
-
-    while (game.inSpawnPhase()) {
-      game.executeNextTick();
-    }
+    game.executeNextTick();
+    game.executeNextTick();
 
     attacker = game.player(attackerInfo.id);
     defender = game.player(defenderInfo.id);
@@ -97,7 +111,7 @@ describe("Attack", () => {
     constructionExecution(game, defender, 1, 1, UnitType.MissileSilo);
     expect(defender.units(UnitType.MissileSilo)).toHaveLength(1);
 
-    sendBoat(game.ref(15, 8), game.ref(10, 5), 100);
+    sendBoat(game.ref(15, 8), 100);
 
     constructionExecution(game, defender, 0, 15, UnitType.AtomBomb, 3);
     const nuke = defender.units(UnitType.AtomBomb)[0];
@@ -106,10 +120,44 @@ describe("Attack", () => {
     const ship = defender.units(UnitType.TransportShip)[0];
     expect(ship.troops()).toBe(100);
 
-    game.executeNextTick();
+    const updates = game.executeNextTick();
+    const updatedShip = defender.units(UnitType.TransportShip)[0];
+    const shipUpdates = (updates[GameUpdateType.Unit] as UnitUpdate[]).filter(
+      (u) => u.id === ship.id(),
+    );
 
     expect(nuke.isActive()).toBe(false);
-    expect(defender.units(UnitType.TransportShip)[0].troops()).toBeLessThan(90);
+    expect(updatedShip.troops()).toBeLessThan(90);
+    expect(shipUpdates).toContainEqual(
+      expect.objectContaining({
+        id: ship.id(),
+        unitType: UnitType.TransportShip,
+        troops: updatedShip.troops(),
+        transportShipState: expect.objectContaining({
+          troops: updatedShip.troops(),
+        }),
+      }),
+    );
+  });
+
+  test("Boat penalty on retreat Transport Ship arrival", async () => {
+    const player_start_troops = defender.troops();
+    const boat_troops = player_start_troops * 0.5;
+
+    sendBoat(game.ref(15, 8), boat_troops);
+
+    game.executeNextTick();
+
+    const ship = defender.units(UnitType.TransportShip)[0];
+    expect(ship.troops()).toBe(boat_troops);
+    expect(ship.isActive()).toBe(true);
+
+    ship.updateTransportShipState({ isRetreating: true });
+    game.executeNextTick();
+
+    expect(ship.isActive()).toBe(false);
+    expect(boat_troops).toBeLessThan(defender.troops());
+    expect(defender.troops()).toBeLessThan(player_start_troops);
   });
 });
 
@@ -122,7 +170,7 @@ function addPlayerToGame(
   tile: TileRef,
 ): Player {
   game.addPlayer(playerInfo);
-  game.addExecution(new SpawnExecution(playerInfo, tile));
+  game.addExecution(new SpawnExecution(gameID, playerInfo, tile));
   return game.player(playerInfo.id);
 }
 
@@ -148,14 +196,12 @@ describe("Attack race condition with alliance requests", () => {
       null,
       "playerB_id",
     );
-    playerB = addPlayerToGame(playerBInfo, game, game.ref(0, 10));
-
-    while (game.inSpawnPhase()) {
-      game.executeNextTick();
-    }
+    playerB = addPlayerToGame(playerBInfo, game, game.ref(0, 11));
+    game.executeNextTick();
+    game.executeNextTick();
   });
 
-  it("should not mark attacker as traitor when alliance is formed after attack starts", async () => {
+  it("Should not mark attacker as traitor when alliance is formed after attack starts", async () => {
     // Player A sends alliance request to Player B
     const allianceRequest = playerA.createAllianceRequest(playerB);
     expect(allianceRequest).not.toBeNull();
@@ -176,34 +222,44 @@ describe("Attack race condition with alliance requests", () => {
       playerA.id(),
       null,
     );
-    game.addExecution(counterAttackExecution);
 
     // Player B accepts the alliance request
     if (allianceRequest) {
       allianceRequest.accept();
     }
 
+    game.addExecution(counterAttackExecution);
+
     // Execute a few ticks to process the attacks
     for (let i = 0; i < 5; i++) {
       game.executeNextTick();
     }
 
+    expect(playerA.isAlive()).toBe(true);
+    expect(playerB.isAlive()).toBe(true);
+
     // Player A should not be marked as traitor because the alliance was formed after the attack started
     expect(playerA.isTraitor()).toBe(false);
 
+    expect(playerA.isAlliedWith(playerB)).toBe(true);
+    expect(playerB.isAlliedWith(playerA)).toBe(true);
     // The attacks should have retreated due to the alliance being formed
     expect(playerA.outgoingAttacks()).toHaveLength(0);
     expect(playerB.outgoingAttacks()).toHaveLength(0);
   });
 
-  it("should mark attacker as traitor when alliance existed before attack", async () => {
+  it("Should prevent player from attacking allied player", async () => {
     // Create an alliance between Player A and Player B
     const allianceRequest = playerA.createAllianceRequest(playerB);
     if (allianceRequest) {
       allianceRequest.accept();
     }
 
-    // Player A attacks Player B (should break the alliance)
+    // Verify alliance exists
+    expect(playerA.isAlliedWith(playerB)).toBe(true);
+    expect(playerB.isAlliedWith(playerA)).toBe(true);
+
+    // Player A tries to attack Player B (should be blocked)
     const attackExecution = new AttackExecution(
       null,
       playerA,
@@ -217,11 +273,14 @@ describe("Attack race condition with alliance requests", () => {
       game.executeNextTick();
     }
 
-    // Player A should be marked as traitor because they attacked an ally
-    expect(playerA.isTraitor()).toBe(true);
+    // No ongoing attacks should exist for either side
+    expect(playerA.outgoingAttacks()).toHaveLength(0);
+    expect(playerB.outgoingAttacks()).toHaveLength(0);
+    expect(playerA.incomingAttacks()).toHaveLength(0);
+    expect(playerB.incomingAttacks()).toHaveLength(0);
   });
 
-  test("should cancel alliance requests if the recipient attacks", async () => {
+  test("Should cancel alliance requests if the recipient attacks", async () => {
     // Player A sends alliance request to Player B
     const allianceRequest = playerA.createAllianceRequest(playerB);
     expect(allianceRequest).not.toBeNull();
@@ -245,7 +304,7 @@ describe("Attack race condition with alliance requests", () => {
     expect(playerB.incomingAllianceRequests()).toHaveLength(0);
   });
 
-  test("should cancel the proper alliance request among many", async () => {
+  test("Should cancel the proper alliance request among many", async () => {
     // Add a new player to have more alliance requests
     const playerCInfo = new PlayerInfo(
       "playerB",
@@ -254,6 +313,8 @@ describe("Attack race condition with alliance requests", () => {
       "playerB_id",
     );
     const playerC = addPlayerToGame(playerCInfo, game, game.ref(10, 10));
+    game.executeNextTick();
+    game.executeNextTick();
 
     // Player A sends alliance request to Player B
     const allianceRequestAtoB = playerA.createAllianceRequest(playerB);
@@ -282,5 +343,383 @@ describe("Attack race condition with alliance requests", () => {
     expect(playerA.outgoingAllianceRequests()).toHaveLength(0);
     // However C->B should remain
     expect(playerB.incomingAllianceRequests()).toHaveLength(1);
+  });
+});
+
+describe("Transport ship alliance rejection", () => {
+  beforeEach(async () => {
+    game = await setup("ocean_and_land", {
+      infiniteGold: true,
+      instantBuild: true,
+      infiniteTroops: true,
+    });
+
+    const playerAInfo = new PlayerInfo(
+      "playerA",
+      PlayerType.Human,
+      null,
+      "playerA_id",
+    );
+    // close to the water to send boats
+    playerA = addPlayerToGame(playerAInfo, game, game.ref(7, 0));
+
+    const playerBInfo = new PlayerInfo(
+      "playerB",
+      PlayerType.Human,
+      null,
+      "playerB_id",
+    );
+    playerB = addPlayerToGame(playerBInfo, game, game.ref(7, 15));
+    game.executeNextTick();
+    game.executeNextTick();
+  });
+
+  test("Should cancel alliance requests if the recipient sends a transport ship", async () => {
+    // Player A sends alliance request to Player B
+    const allianceRequest = playerA.createAllianceRequest(playerB);
+    expect(allianceRequest).not.toBeNull();
+    expect(playerB.incomingAllianceRequests()).toHaveLength(1);
+
+    // Player B sends a transport ship toward Player A's territory
+    game.addExecution(new TransportShipExecution(playerB, game.ref(7, 0), 0));
+
+    // Execute a tick to process the transport ship launch
+    game.executeNextTick();
+
+    // Alliance request should be rejected since player B sent a naval invasion
+    expect(playerA.outgoingAllianceRequests()).toHaveLength(0);
+    expect(playerB.incomingAllianceRequests()).toHaveLength(0);
+  });
+});
+
+describe("Attack immunity", () => {
+  beforeEach(async () => {
+    game = await setup(
+      "ocean_and_land",
+      {
+        infiniteGold: true,
+        instantBuild: true,
+        infiniteTroops: true,
+      },
+      [],
+      undefined,
+      undefined,
+      false,
+    );
+
+    (game.config() as TestConfig).setSpawnImmunityDuration(immunityPhaseTicks);
+
+    const playerAInfo = new PlayerInfo(
+      "playerA",
+      PlayerType.Human,
+      null,
+      "playerA_id",
+    );
+    // close to the water to send boats
+    playerA = addPlayerToGame(playerAInfo, game, game.ref(7, 0));
+
+    const playerBInfo = new PlayerInfo(
+      "playerB",
+      PlayerType.Human,
+      null,
+      "playerB_id",
+    );
+    playerB = addPlayerToGame(playerBInfo, game, game.ref(7, 15));
+    game.executeNextTick();
+    game.executeNextTick();
+  });
+
+  test("Should not be able to attack during immunity phase", async () => {
+    // Player A attacks Player B
+    const attackExecution = new AttackExecution(
+      null,
+      playerA,
+      playerB.id(),
+      null,
+    );
+    game.addExecution(attackExecution);
+    game.executeNextTick();
+    expect(playerA.outgoingAttacks()).toHaveLength(0);
+  });
+
+  test("Should be able to attack after immunity phase", async () => {
+    waitForImmunityToEnd();
+    // Player A attacks Player B
+    const attackExecution = new AttackExecution(
+      null,
+      playerA,
+      playerB.id(),
+      null,
+    );
+    game.addExecution(attackExecution);
+    game.executeNextTick();
+    expect(playerA.outgoingAttacks()).toHaveLength(1);
+  });
+
+  test("Ensure a player can't attack during all the immunity phase", async () => {
+    // Execute a few ticks but stop right before the immunity phase is over
+    for (let i = 0; i < immunityPhaseTicks - 2; i++) {
+      game.executeNextTick();
+    }
+    // Player A attacks Player B
+    game.addExecution(new AttackExecution(null, playerA, playerB.id(), null));
+    game.executeNextTick(); // ticks === immunityPhaseTicks - 1 here
+    // Attack is not possible during immunity
+    expect(playerA.outgoingAttacks()).toHaveLength(0);
+
+    // Retry after the immunity is over
+    game.executeNextTick(); // ticks === immunityPhaseTicks
+    game.addExecution(new AttackExecution(null, playerA, playerB.id(), null));
+    game.executeNextTick();
+    // Attack is now possible right after
+    expect(playerA.outgoingAttacks()).toHaveLength(1);
+  });
+
+  test("Should not be able to send a boat during immunity phase", async () => {
+    // Player A sends a boat targeting Player B
+    game.addExecution(new TransportShipExecution(playerA, game.ref(7, 15), 10));
+    game.executeNextTick();
+    expect(playerA.units(UnitType.TransportShip)).toHaveLength(0);
+  });
+
+  test("Should be able to send a boat after immunity phase", async () => {
+    waitForImmunityToEnd();
+    // Player A sends a boat targeting Player B
+    game.addExecution(new TransportShipExecution(playerA, game.ref(7, 15), 10));
+    game.executeNextTick();
+    expect(playerA.units(UnitType.TransportShip)).toHaveLength(1);
+  });
+
+  test("Should not be able to attack nations during nation immunity phase", async () => {
+    (game.config() as TestConfig).setNationSpawnImmunityDuration(
+      immunityPhaseTicks,
+    );
+    const nationId = "nation_id";
+    const nation = new PlayerInfo("nation", PlayerType.Nation, null, nationId);
+    game.addPlayer(nation);
+    // Player A attacks the nation during nation immunity
+    const attackExecution = new AttackExecution(null, playerA, nationId, null);
+    game.addExecution(attackExecution);
+    game.executeNextTick();
+    expect(playerA.outgoingAttacks()).toHaveLength(0);
+  });
+
+  test("Should be able to attack nations after nation immunity phase", async () => {
+    (game.config() as TestConfig).setNationSpawnImmunityDuration(
+      immunityPhaseTicks,
+    );
+    const nationId = "nation_id";
+    const nation = new PlayerInfo("nation", PlayerType.Nation, null, nationId);
+    game.addPlayer(nation);
+    waitForImmunityToEnd();
+    // Player A attacks the nation after immunity
+    const attackExecution = new AttackExecution(null, playerA, nationId, null);
+    game.addExecution(attackExecution);
+    game.executeNextTick();
+    expect(playerA.outgoingAttacks()).toHaveLength(1);
+  });
+
+  test("Should be able to attack bots during immunity phase", async () => {
+    const botId = "bot_id";
+    const bot = new PlayerInfo("bot", PlayerType.Bot, null, botId);
+    game.addPlayer(bot);
+    // Player A attacks the bot
+    const attackExecution = new AttackExecution(null, playerA, botId, null);
+    game.addExecution(attackExecution);
+    game.executeNextTick();
+    expect(playerA.outgoingAttacks()).toHaveLength(1);
+  });
+
+  test("Can't send nuke during immunity phase", async () => {
+    constructionExecution(game, playerA, 7, 0, UnitType.MissileSilo);
+    expect(playerA.units(UnitType.MissileSilo)).toHaveLength(1);
+    // Player A sends a bomb to player B
+    constructionExecution(game, playerA, 0, 11, UnitType.AtomBomb, 3);
+    expect(playerA.units(UnitType.AtomBomb)).toHaveLength(0);
+    // Now wait for immunity to end
+    waitForImmunityToEnd();
+    // And send the exact same order
+    constructionExecution(game, playerA, 0, 11, UnitType.AtomBomb, 3);
+    expect(playerA.units(UnitType.AtomBomb)).toHaveLength(1);
+  });
+
+  test("Should abort TransportShipExecution when target is the attacker itself", async () => {
+    // Wait for spawn immunity to end to ensure it doesn't prematurely abort the execution
+    waitForImmunityToEnd();
+
+    // playerA tries to send a transport ship targeting one of playerA's own tiles (spawn tile at 7, 0)
+    const selfTarget = game.ref(7, 0);
+    const exec = new TransportShipExecution(playerA, selfTarget, 10);
+    game.addExecution(exec);
+    game.executeNextTick();
+
+    // Verify it aborted immediately: active is false, and no transport ship unit spawned
+    expect(exec.isActive()).toBe(false);
+    expect(playerA.units(UnitType.TransportShip)).toHaveLength(0);
+  });
+
+  test("Nation can attack human during PVP immunity", async () => {
+    const nationInfo = new PlayerInfo(
+      "nation",
+      PlayerType.Nation,
+      null,
+      "nation_id",
+    );
+    const nation = addPlayerToGame(nationInfo, game, game.ref(15, 0));
+    game.executeNextTick();
+    game.executeNextTick();
+
+    // Nation attacks playerA during PVP immunity - should succeed
+    game.addExecution(new AttackExecution(null, nation, "playerA_id", null));
+    game.executeNextTick();
+    expect(nation.outgoingAttacks()).toHaveLength(1);
+  });
+
+  test("Bot can attack human during PVP immunity", async () => {
+    const botInfo = new PlayerInfo("bot", PlayerType.Bot, null, "bot_id");
+    const bot = addPlayerToGame(botInfo, game, game.ref(15, 0));
+    game.executeNextTick();
+    game.executeNextTick();
+
+    // Bot attacks playerA during PVP immunity - should succeed
+    game.addExecution(new AttackExecution(null, bot, "playerA_id", null));
+    game.executeNextTick();
+    expect(bot.outgoingAttacks()).toHaveLength(1);
+  });
+
+  test("Nation can attack nation during PVP immunity", async () => {
+    const nationAInfo = new PlayerInfo(
+      "nationA",
+      PlayerType.Nation,
+      null,
+      "nationA_id",
+    );
+    const nationA = addPlayerToGame(nationAInfo, game, game.ref(15, 0));
+
+    const nationBInfo = new PlayerInfo(
+      "nationB",
+      PlayerType.Nation,
+      null,
+      "nationB_id",
+    );
+    addPlayerToGame(nationBInfo, game, game.ref(15, 15));
+    game.executeNextTick();
+    game.executeNextTick();
+
+    // Nation A attacks Nation B during PVP immunity - should succeed
+    game.addExecution(new AttackExecution(null, nationA, "nationB_id", null));
+    game.executeNextTick();
+    expect(nationA.outgoingAttacks()).toHaveLength(1);
+  });
+
+  test("Nation cannot attack allied human during PVP immunity", async () => {
+    const nationInfo = new PlayerInfo(
+      "nation",
+      PlayerType.Nation,
+      null,
+      "nation_id",
+    );
+    const nation = addPlayerToGame(nationInfo, game, game.ref(15, 0));
+    game.executeNextTick();
+    game.executeNextTick();
+
+    // Create alliance between nation and playerA
+    const allianceRequest = nation.createAllianceRequest(playerA);
+    if (allianceRequest) {
+      allianceRequest.accept();
+    }
+    expect(nation.isAlliedWith(playerA)).toBe(true);
+
+    // Nation tries to attack allied playerA during immunity - should be blocked by friendliness
+    game.addExecution(new AttackExecution(null, nation, "playerA_id", null));
+    game.executeNextTick();
+    expect(nation.outgoingAttacks()).toHaveLength(0);
+  });
+});
+
+describe("Fractional attack troop duplication (#4948)", () => {
+  let dupeGame: Game;
+  let dupeAttacker: Player;
+  let dupeDefender: Player;
+
+  beforeEach(async () => {
+    dupeGame = await setup("ocean_and_land", {
+      infiniteGold: true,
+      instantBuild: true,
+    });
+    const attackerInfo = new PlayerInfo(
+      "attacker dude",
+      PlayerType.Human,
+      null,
+      "attacker_id",
+    );
+    const defenderInfo = new PlayerInfo(
+      "defender dude",
+      PlayerType.Human,
+      null,
+      "defender_id",
+    );
+    dupeGame.addPlayer(attackerInfo);
+    dupeGame.addPlayer(defenderInfo);
+
+    dupeGame.addExecution(
+      new SpawnExecution(
+        gameID,
+        dupeGame.player(attackerInfo.id).info(),
+        dupeGame.ref(0, 10),
+      ),
+      new SpawnExecution(
+        gameID,
+        dupeGame.player(defenderInfo.id).info(),
+        dupeGame.ref(0, 15),
+      ),
+    );
+    dupeGame.executeNextTick();
+    dupeGame.executeNextTick();
+
+    dupeAttacker = dupeGame.player(attackerInfo.id);
+    dupeDefender = dupeGame.player(defenderInfo.id);
+  });
+
+  function outgoingTroops(): number {
+    return dupeAttacker
+      .outgoingAttacks()
+      .reduce((sum, attack) => sum + attack.troops(), 0);
+  }
+
+  it("carries only the troops that were actually deducted", () => {
+    dupeGame.addExecution(
+      new AttackExecution(50.7, dupeAttacker, dupeDefender.id()),
+    );
+    dupeGame.executeNextTick();
+
+    // removeTroops() floors, so 50.7 costs the owner 50. The attack must not
+    // be worth more than that, or retreat refunds troops nobody paid for.
+    expect(outgoingTroops()).toBe(50);
+  });
+
+  it("does not accumulate value from a burst of sub-troop attacks", () => {
+    for (let i = 0; i < 10; i++) {
+      dupeGame.addExecution(
+        new AttackExecution(0.999, dupeAttacker, dupeDefender.id()),
+      );
+    }
+    dupeGame.executeNextTick();
+
+    // Each request deducts 0. Combining ten of them must not produce an
+    // attack worth 9.99 that retreat would refund as 9 free troops.
+    expect(outgoingTroops()).toBe(0);
+  });
+
+  it("keeps attack troops integral so combining cannot drift", () => {
+    for (let i = 0; i < 5; i++) {
+      dupeGame.addExecution(
+        new AttackExecution(20.4, dupeAttacker, dupeDefender.id()),
+      );
+    }
+    dupeGame.executeNextTick();
+
+    expect(Number.isInteger(outgoingTroops())).toBe(true);
+    expect(outgoingTroops()).toBe(100);
   });
 });

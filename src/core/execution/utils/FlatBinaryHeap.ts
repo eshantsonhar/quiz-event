@@ -43,12 +43,11 @@ export class FlatBinaryHeap {
     this.tiles[i] = tile;
   }
 
-  //remove tiles
-  dequeue(): [TileRef, number] {
+  /** remove and return the lowest-priority tile (no per-call allocation) */
+  dequeue(): TileRef {
     if (this.len === 0) throw new Error("heap empty");
 
     const topTile = this.tiles[0];
-    const topPri = this.pri[0];
 
     const lastPri = this.pri[--this.len];
     const lastTile = this.tiles[this.len];
@@ -68,7 +67,31 @@ export class FlatBinaryHeap {
     }
     this.pri[i] = lastPri;
     this.tiles[i] = lastTile;
-    return [topTile, topPri];
+    return topTile;
+  }
+
+  /**
+   * Live entries in array order (the exact heap layout: ties between equal
+   * priorities dequeue by position), for game snapshots.
+   */
+  getState(): { pri: Float32Array; tiles: Uint32Array; capacity: number } {
+    return {
+      pri: this.pri.slice(0, this.len),
+      tiles: Uint32Array.from(this.tiles.slice(0, this.len)),
+      capacity: this.pri.length,
+    };
+  }
+
+  static fromState(s: {
+    pri: Float32Array;
+    tiles: Uint32Array;
+    capacity: number;
+  }): FlatBinaryHeap {
+    const heap = new FlatBinaryHeap(s.capacity);
+    heap.pri.set(s.pri);
+    s.tiles.forEach((t, i) => (heap.tiles[i] = t));
+    heap.len = s.tiles.length;
+    return heap;
   }
 
   /** double the underlying storage */

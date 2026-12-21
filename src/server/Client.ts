@@ -1,7 +1,12 @@
-import { ClientID, Winner } from "../core/Schemas";
-import { Tick } from "../core/game/Game";
-import { TokenPayload } from "../core/ApiSchemas";
 import WebSocket from "ws";
+import { TokenPayload } from "../core/ApiSchemas";
+import { Tick } from "../core/game/Game";
+import {
+  ClientID,
+  ClientPlatform,
+  PlayerCosmetics,
+  Winner,
+} from "../core/Schemas";
 
 export class Client {
   public lastPing: number = Date.now();
@@ -14,12 +19,22 @@ export class Client {
     public readonly clientID: ClientID,
     public readonly persistentID: string,
     public readonly claims: TokenPayload | null,
-    public readonly roles: string[] | undefined,
+    public readonly role: string | null,
     public readonly flares: string[] | undefined,
     public readonly ip: string,
-    public readonly username: string,
-    public readonly ws: WebSocket,
-    public readonly flag: string | undefined,
-    public readonly pattern: string | undefined,
+    public username: string,
+    public clanTag: string | null,
+    public ws: WebSocket,
+    public readonly cosmetics: PlayerCosmetics | undefined,
+    public readonly publicId: string | undefined,
+    public readonly friends: string[],
+    // Set once at join, and again by GameServer when someone arrives after the
+    // game has started — the player list is already frozen, so they can only watch.
+    public spectator: boolean = false,
+    // Whether the API reported this account as trusted when it joined (the
+    // gate for GameConfig.trusted). Anonymous joins are never trusted.
+    public readonly trusted: boolean = false,
+    // Client-reported and unverified; metric dimension only.
+    public readonly platform: ClientPlatform | "unknown" = "unknown",
   ) {}
 }

@@ -1,11 +1,13 @@
-import { PlayerInfo, PlayerType } from "../src/core/game/Game";
 import { DonateGoldExecution } from "../src/core/execution/DonateGoldExecution";
 import { DonateTroopsExecution } from "../src/core/execution/DonateTroopExecution";
 import { SpawnExecution } from "../src/core/execution/SpawnExecution";
+import { PlayerInfo, PlayerType } from "../src/core/game/Game";
+import { GameID } from "../src/core/Schemas";
 import { setup } from "./util/Setup";
 
 describe("Donate troops to an ally", () => {
   it("Troops should be successfully donated", async () => {
+    const gameID: GameID = "game_id";
     const game = await setup("ocean_and_land", {
       infiniteTroops: false,
       donateTroops: true,
@@ -35,13 +37,9 @@ describe("Donate troops to an ally", () => {
     const spawnB = game.ref(0, 15);
 
     game.addExecution(
-      new SpawnExecution(donorInfo, spawnA),
-      new SpawnExecution(recipientInfo, spawnB),
+      new SpawnExecution(gameID, donorInfo, spawnA),
+      new SpawnExecution(gameID, recipientInfo, spawnB),
     );
-
-    while (game.inSpawnPhase()) {
-      game.executeNextTick();
-    }
 
     // donor sends alliance request to recipient
     const allianceRequest = donor.createAllianceRequest(recipient);
@@ -73,6 +71,7 @@ describe("Donate gold to an ally", () => {
       infiniteGold: false,
       donateGold: true,
     });
+    const gameID: GameID = "game_id";
 
     const donorInfo = new PlayerInfo(
       "donor",
@@ -98,13 +97,9 @@ describe("Donate gold to an ally", () => {
     const spawnB = game.ref(0, 15);
 
     game.addExecution(
-      new SpawnExecution(donorInfo, spawnA),
-      new SpawnExecution(recipientInfo, spawnB),
+      new SpawnExecution(gameID, donorInfo, spawnA),
+      new SpawnExecution(gameID, recipientInfo, spawnB),
     );
-
-    while (game.inSpawnPhase()) {
-      game.executeNextTick();
-    }
 
     // donor sends alliance request to recipient
     const allianceRequest = donor.createAllianceRequest(recipient);
@@ -120,14 +115,46 @@ describe("Donate gold to an ally", () => {
     donor.addGold(6000n);
     const donorGoldBefore = donor.gold();
     const recipientGoldBefore = recipient.gold();
-    game.addExecution(new DonateGoldExecution(donor, recipientInfo.id, 5000n));
+    game.addExecution(new DonateGoldExecution(donor, recipientInfo.id, 5000));
 
-    for (let i = 0; i < 5; i++) {
-      game.executeNextTick();
-    }
+    game.executeNextTick();
+    game.executeNextTick();
 
-    expect(donor.gold() < donorGoldBefore).toBe(true);
-    expect(recipient.gold() > recipientGoldBefore).toBe(true);
+    // 1 tick elapsed; PlayerExecution adds 100n passive income from workers
+    const passiveIncome = 100n;
+    expect(donor.gold()).toBe(donorGoldBefore - 5000n + passiveIncome);
+    expect(recipient.gold()).toBe(recipientGoldBefore + 5000n + passiveIncome);
+  });
+
+  it("Gold should default to 1/3 when null is passed", async () => {
+    const game = await setup("ocean_and_land", {
+      infiniteGold: false,
+      donateGold: true,
+    });
+    const dInfo = new PlayerInfo("d", PlayerType.Human, null, "d_id");
+    const rInfo = new PlayerInfo("r", PlayerType.Human, null, "r_id");
+    game.addPlayer(dInfo);
+    game.addPlayer(rInfo);
+    const donor = game.player(dInfo.id),
+      recipient = game.player(rInfo.id);
+    game.addExecution(
+      new SpawnExecution("g", dInfo, game.ref(0, 10)),
+      new SpawnExecution("g", rInfo, game.ref(0, 15)),
+    );
+    donor.createAllianceRequest(recipient)?.accept();
+    game.executeNextTick();
+    const donation = new DonateGoldExecution(donor, rInfo.id, null);
+    donor.addGold(9000n);
+    const goldBefore = donor.gold(),
+      recBefore = recipient.gold();
+    game.addExecution(donation);
+    game.executeNextTick();
+    game.executeNextTick();
+    // 1 tick elapsed for donation transfer; PlayerExecution adds 100n passive income from workers
+    const passiveIncome = 100n;
+    const expectedDonation = goldBefore / 3n;
+    expect(donor.gold()).toBe(goldBefore - expectedDonation + passiveIncome);
+    expect(recipient.gold()).toBe(recBefore + expectedDonation + passiveIncome);
   });
 });
 
@@ -137,6 +164,7 @@ describe("Donate troops to a non ally", () => {
       infiniteTroops: false,
       donateTroops: true,
     });
+    const gameID: GameID = "game_id";
 
     const donorInfo = new PlayerInfo(
       "donor",
@@ -162,13 +190,9 @@ describe("Donate troops to a non ally", () => {
     const spawnB = game.ref(0, 15);
 
     game.addExecution(
-      new SpawnExecution(donorInfo, spawnA),
-      new SpawnExecution(recipientInfo, spawnB),
+      new SpawnExecution(gameID, donorInfo, spawnA),
+      new SpawnExecution(gameID, recipientInfo, spawnB),
     );
-
-    while (game.inSpawnPhase()) {
-      game.executeNextTick();
-    }
 
     // Donor sends alliance request to Recipient
     const allianceRequest = donor.createAllianceRequest(recipient);
@@ -197,6 +221,7 @@ describe("Donate Gold to a non ally", () => {
       infiniteGold: false,
       donateGold: true,
     });
+    const gameID: GameID = "game_id";
 
     const donorInfo = new PlayerInfo(
       "donor",
@@ -222,13 +247,9 @@ describe("Donate Gold to a non ally", () => {
     const spawnB = game.ref(0, 15);
 
     game.addExecution(
-      new SpawnExecution(donorInfo, spawnA),
-      new SpawnExecution(recipientInfo, spawnB),
+      new SpawnExecution(gameID, donorInfo, spawnA),
+      new SpawnExecution(gameID, recipientInfo, spawnB),
     );
-
-    while (game.inSpawnPhase()) {
-      game.executeNextTick();
-    }
 
     // Donor sends alliance request to Recipient
     const allianceRequest = donor.createAllianceRequest(recipient);
@@ -242,11 +263,59 @@ describe("Donate Gold to a non ally", () => {
     const donorGoldBefore = donor.gold();
     const recipientGoldBefore = donor.gold();
 
-    game.addExecution(new DonateGoldExecution(donor, recipientInfo.id, 5000n));
+    game.addExecution(new DonateGoldExecution(donor, recipientInfo.id, 5000));
     game.executeNextTick();
 
     // Gold should not be donated since they are not allies
     expect(donor.gold() >= donorGoldBefore).toBe(true);
     expect(recipient.gold() >= recipientGoldBefore).toBe(true);
+  });
+});
+
+describe("Self donation prevention", () => {
+  it("Should evaluate isFriendly(this) to true but disallow donating to self", async () => {
+    const game = await setup("ocean_and_land", {
+      infiniteGold: false,
+      infiniteTroops: false,
+      donateGold: true,
+      donateTroops: true,
+    });
+    const gameID: GameID = "game_id";
+
+    // Create a player with team=0/null (default/FFA)
+    const playerInfo = new PlayerInfo(
+      "player_self",
+      PlayerType.Human,
+      null,
+      "self_id",
+    );
+    game.addPlayer(playerInfo);
+
+    const player = game.player(playerInfo.id);
+    const spawnA = game.ref(0, 10);
+
+    game.addExecution(new SpawnExecution(gameID, playerInfo, spawnA));
+    game.executeNextTick();
+
+    // Assert player.isFriendly(player) === true
+    expect(player.isFriendly(player)).toBe(true);
+
+    // Assert canDonateGold and canDonateTroops return false for self
+    expect(player.canDonateGold(player)).toBe(false);
+    expect(player.canDonateTroops(player)).toBe(false);
+
+    // Try executing DonateGoldExecution and DonateTroopsExecution on self
+    player.addGold(1000n);
+    player.addTroops(1000);
+    const goldBefore = player.gold();
+    const troopsBefore = player.troops();
+
+    game.addExecution(new DonateGoldExecution(player, player.id(), 500));
+    game.addExecution(new DonateTroopsExecution(player, player.id(), 500));
+    game.executeNextTick();
+
+    // Verify no changes occurred to gold or troops (execution failed/aborted)
+    expect(player.gold()).toBeGreaterThanOrEqual(goldBefore);
+    expect(player.troops()).toBeGreaterThanOrEqual(troopsBefore);
   });
 });

@@ -1,69 +1,79 @@
+import { placeName, placeSpawnName } from "../client/hud/NameBoxCalculator";
+import { Config } from "./configuration/Config";
+import { DoomsdayClockExecution } from "./execution/DoomsdayClockExecution";
+import { Executor } from "./execution/ExecutionManager";
+import { RecomputeRailClusterExecution } from "./execution/RecomputeRailClusterExecution";
+import { SpawnTimerExecution } from "./execution/SpawnTimerExecution";
+import { WinCheckExecution } from "./execution/WinCheckExecution";
 import {
   AllPlayers,
-  Attack,
-  Cell,
+  BuildableUnit,
   Game,
+  GameType,
   GameUpdates,
   NameViewData,
-  Nation,
   Player,
   PlayerActions,
   PlayerBorderTiles,
+  PlayerBuildableUnitType,
   PlayerID,
   PlayerInfo,
   PlayerProfile,
   PlayerType,
+  UnitType,
 } from "./game/Game";
+import { createGame } from "./game/GameImpl";
+import { UnitImpl } from "./game/UnitImpl";
+import { TileRef } from "./game/GameMap";
+import { GameMapLoader } from "./game/GameMapLoader";
+import { ErrorUpdate, GameUpdateViewData } from "./game/GameUpdates";
+import { createNationsForGame } from "./game/NationCreation";
+import { loadTerrainMap as loadGameMap } from "./game/TerrainMapLoader";
+import { PseudoRandom } from "./PseudoRandom";
 import { ClientID, GameStartInfo, Turn } from "./Schemas";
 import {
-  ErrorUpdate,
-  GameUpdateType,
-  GameUpdateViewData,
-} from "./game/GameUpdates";
-import { sanitize, simpleHash } from "./Util";
-import { Executor } from "./execution/ExecutionManager";
-import { GameMapLoader } from "./game/GameMapLoader";
-import { PseudoRandom } from "./PseudoRandom";
-import { TileRef } from "./game/GameMap";
-import { WinCheckExecution } from "./execution/WinCheckExecution";
-import { createGame } from "./game/GameImpl";
-import { fixProfaneUsername } from "./validations/username";
-import { getConfig } from "./configuration/ConfigLoader";
-import { loadTerrainMap } from "./game/TerrainMapLoader";
-import { placeName } from "../client/graphics/NameBoxCalculator";
+  readSnapshotHeader,
+  restoreGame,
+  snapshotGame,
+} from "./snapshot/GameSnapshot";
+import { simpleHash } from "./Util";
 
 export async function createGameRunner(
   gameStart: GameStartInfo,
-  clientID: ClientID,
+  clientID: ClientID | undefined,
   mapLoader: GameMapLoader,
   callBack: (gu: GameUpdateViewData | ErrorUpdate) => void,
 ): Promise<GameRunner> {
-  const config = await getConfig(gameStart.config, null);
-  const gameMap = await loadTerrainMap(gameStart.config.gameMap, mapLoader);
+  const config = new Config(gameStart.config, null, false, gameStart.listed);
+  const gameMap = await loadGameMap(
+    gameStart.config.gameMap,
+    gameStart.config.gameMapSize,
+    mapLoader,
+    false, // Worker never renders layers — skip image loading to save memory.
+    true, // The game mutates its maps; never share them with another game.
+  );
   const random = new PseudoRandom(simpleHash(gameStart.gameID));
 
-  const humans = gameStart.players.map(
-    (p) =>
-      new PlayerInfo(
-        p.clientID === clientID
-          ? sanitize(p.username)
-          : fixProfaneUsername(sanitize(p.username)),
-        PlayerType.Human,
-        p.clientID,
-        random.nextID(),
-      ),
-  );
-
-  const nations = gameStart.config.disableNPCs
-    ? []
-    : gameMap.manifest.nations.map(
-      (n) =>
-        new Nation(
-          new Cell(n.coordinates[0], n.coordinates[1]),
-          n.strength,
-          new PlayerInfo(n.name, PlayerType.FakeHuman, null, random.nextID()),
-        ),
+  const humans = gameStart.players.map((p) => {
+    return new PlayerInfo(
+      p.username,
+      PlayerType.Human,
+      p.clientID,
+      random.nextID(),
+      p.isLobbyCreator ?? false,
+      p.clanTag,
+      p.friends ?? [],
+      p.teamIndex ?? null,
     );
+  });
+
+  const nations = createNationsForGame(
+    gameStart,
+    gameMap.nations,
+    gameMap.additionalNations,
+    humans.length,
+    random,
+  );
 
   const game: Game = createGame(
     humans,
@@ -71,52 +81,129 @@ export async function createGameRunner(
     gameMap.gameMap,
     gameMap.miniGameMap,
     config,
+    gameMap.teamGameSpawnAreas,
   );
 
   const gr = new GameRunner(
     game,
-    new Executor(game, gameStart.gameID, clientID),
+    new Executor(
+      game,
+      gameStart.gameID,
+      clientID,
+      gameStart.tribes?.map((t) => t.name),
+    ),
     callBack,
   );
   gr.init();
   return gr;
 }
 
+/**
+ * Rebuilds a runner from a snapshot (see src/core/snapshot). The game resumes
+ * at the snapshot's tick: the first turn added afterwards is the turn for
+ * that tick. Only runtime details (game id, listing) come from `gameStart`;
+ * the config, players and all state come from the snapshot.
+ */
+export async function createGameRunnerFromSnapshot(
+  gameStart: GameStartInfo,
+  snapshot: Uint8Array,
+  clientID: ClientID | undefined,
+  mapLoader: GameMapLoader,
+  callBack: (gu: GameUpdateViewData | ErrorUpdate) => void,
+): Promise<GameRunner> {
+  const header = readSnapshotHeader(snapshot);
+  const gameMap = await loadGameMap(
+    header.gameConfig.gameMap,
+    header.gameConfig.gameMapSize,
+    mapLoader,
+    false,
+    true, // restore mutates the maps; never onto a shared, used copy
+  );
+  const game = restoreGame(snapshot, {
+    config: (gc) => new Config(gc, null, false, gameStart.listed),
+    gameMap: gameMap.gameMap,
+    miniGameMap: gameMap.miniGameMap,
+    teamGameSpawnAreas: gameMap.teamGameSpawnAreas,
+  });
+  // No init(): the snapshot already holds every execution init() adds.
+  return new GameRunner(
+    game,
+    new Executor(
+      game,
+      gameStart.gameID,
+      clientID,
+      gameStart.tribes?.map((t) => t.name),
+    ),
+    callBack,
+  );
+}
+
 export class GameRunner {
-  private readonly turns: Turn[] = [];
+  private turns: Turn[] = [];
   private currTurn = 0;
   private isExecuting = false;
 
   private playerViewData: Record<PlayerID, NameViewData> = {};
+  // Name placements are recomputed periodically; a runner that starts
+  // mid-game (restored from a snapshot) computes them on its first tick.
+  private viewDataStale = true;
 
   constructor(
     public game: Game,
-    private readonly execManager: Executor,
-    private readonly callBack: (gu: GameUpdateViewData | ErrorUpdate) => void,
+    private execManager: Executor,
+    private callBack: (gu: GameUpdateViewData | ErrorUpdate) => void,
   ) {}
 
+  /**
+   * Serializes the simulation at the current tick boundary. Turns that were
+   * added but not executed yet are not part of it.
+   */
+  snapshot(gitCommit?: string): Uint8Array {
+    if (this.isExecuting) {
+      throw new Error("cannot snapshot while a tick is executing");
+    }
+    return snapshotGame(this.game, {
+      gameID: this.execManager.gameID(),
+      gitCommit,
+    });
+  }
+
   init() {
+    if (this.game.config().gameConfig().gameType !== GameType.Singleplayer) {
+      this.game.addExecution(new SpawnTimerExecution());
+    }
+    if (this.game.config().spawnNations()) {
+      this.game.addExecution(...this.execManager.nationExecutions());
+    }
+    if (this.game.config().isRandomSpawn()) {
+      this.game.addExecution(...this.execManager.spawnPlayers());
+    }
     if (this.game.config().bots() > 0) {
       this.game.addExecution(
-        ...this.execManager.spawnBots(this.game.config().numBots()),
+        ...this.execManager.spawnTribes(this.game.config().bots()),
       );
     }
-    if (this.game.config().spawnNPCs()) {
-      this.game.addExecution(...this.execManager.fakeHumanExecutions());
-    }
     this.game.addExecution(new WinCheckExecution());
+    if (this.game.config().doomsdayClockConfig().enabled) {
+      this.game.addExecution(new DoomsdayClockExecution());
+    }
+    if (!this.game.config().isUnitDisabled(UnitType.Factory)) {
+      this.game.addExecution(
+        new RecomputeRailClusterExecution(this.game.railNetwork()),
+      );
+    }
   }
 
   public addTurn(turn: Turn): void {
     this.turns.push(turn);
   }
 
-  public executeNextTick() {
+  public executeNextTick(pendingTurns?: number): boolean {
     if (this.isExecuting) {
-      return;
+      return false;
     }
     if (this.currTurn >= this.turns.length) {
-      return;
+      return false;
     }
     this.isExecuting = true;
 
@@ -125,10 +212,15 @@ export class GameRunner {
     );
     this.currTurn++;
 
+    const wasInSpawnPhase = this.game.inSpawnPhase();
     let updates: GameUpdates;
+    let tickExecutionDuration: number;
 
     try {
+      const startTime = performance.now();
       updates = this.game.executeNextTick();
+      const endTime = performance.now();
+      tickExecutionDuration = endTime - startTime;
     } catch (error: unknown) {
       if (error instanceof Error) {
         console.error("Game tick error:", error.message);
@@ -139,69 +231,109 @@ export class GameRunner {
       } else {
         console.error("Game tick error:", error);
       }
-      return;
+      this.isExecuting = false;
+      return false;
     }
 
-    if (this.game.inSpawnPhase() && this.game.ticks() % 2 === 0) {
-      this.game
-        .players()
-        .filter(
-          (p) =>
-            p.type() === PlayerType.Human || p.type() === PlayerType.FakeHuman,
-        )
-        .forEach(
-          (p) => (this.playerViewData[p.id()] = placeName(this.game, p)),
-        );
+    // Track whether placements were recomputed this tick — the record is
+    // only attached to the update when it could have changed, so the main
+    // thread doesn't structured-clone an identical ~all-players record on
+    // every other tick.
+    let viewDataChanged = false;
+    if (this.game.inSpawnPhase()) {
+      for (const p of this.game.players()) {
+        if (p.type() !== PlayerType.Human && p.type() !== PlayerType.Nation) {
+          continue;
+        }
+        if (p.spawnTile() === undefined) continue;
+        this.playerViewData[p.id()] = placeSpawnName(this.game, p);
+        viewDataChanged = true;
+      }
     }
 
-    if (this.game.ticks() < 3 || this.game.ticks() % 30 === 0) {
-      this.game.players().forEach((p) => {
+    const spawnJustEnded = wasInSpawnPhase && !this.game.inSpawnPhase();
+    if (
+      spawnJustEnded ||
+      this.viewDataStale ||
+      this.game.ticks() < 3 ||
+      this.game.ticks() % 30 === 0
+    ) {
+      this.viewDataStale = false;
+      for (const p of this.game.players()) {
         this.playerViewData[p.id()] = placeName(this.game, p);
-      });
+      }
+      viewDataChanged = true;
     }
 
-    // Many tiles are updated to pack it into an array
-    const packedTileUpdates = updates[GameUpdateType.Tile].map((u) => u.update);
-    updates[GameUpdateType.Tile] = [];
+    const packedTileUpdates = this.game.drainPackedTileUpdates();
+    const packedMotionPlans = this.game.drainPackedMotionPlans();
+    const packedPlayerUpdates = this.game.drainPackedPlayerUpdates();
+    const packedAttackUpdates = this.game.drainPackedAttackUpdates();
+    const nukeImpactTiles = this.game.drainNukeImpacts();
+    const packedNukeImpacts =
+      nukeImpactTiles.length > 0 ? new Uint32Array(nukeImpactTiles) : undefined;
 
     this.callBack({
-      packedTileUpdates: new BigUint64Array(packedTileUpdates),
-      playerNameViewData: this.playerViewData,
       tick: this.game.ticks(),
-      updates,
+      packedTileUpdates,
+      ...(packedMotionPlans ? { packedMotionPlans } : {}),
+      ...(packedPlayerUpdates ? { packedPlayerUpdates } : {}),
+      ...(packedAttackUpdates ? { packedAttackUpdates } : {}),
+      ...(packedNukeImpacts ? { packedNukeImpacts } : {}),
+      updates: updates,
+      ...(viewDataChanged ? { playerNameViewData: this.playerViewData } : {}),
+      tickExecutionDuration: tickExecutionDuration,
+      pendingTurns: pendingTurns ?? 0,
     });
     this.isExecuting = false;
+    return true;
+  }
+
+  public pendingTurns(): number {
+    return Math.max(0, this.turns.length - this.currTurn);
+  }
+
+  public playerBuildables(
+    playerID: PlayerID,
+    x?: number,
+    y?: number,
+    units?: readonly PlayerBuildableUnitType[],
+  ): BuildableUnit[] {
+    const player = this.game.player(playerID);
+    const tile =
+      x !== undefined && y !== undefined ? this.game.ref(x, y) : null;
+    return player.buildableUnits(tile, units);
   }
 
   public playerActions(
     playerID: PlayerID,
-    x: number,
-    y: number,
+    x?: number,
+    y?: number,
+    units?: readonly PlayerBuildableUnitType[] | null,
   ): PlayerActions {
     const player = this.game.player(playerID);
-    const tile = this.game.ref(x, y);
+    const tile =
+      x !== undefined && y !== undefined ? this.game.ref(x, y) : null;
     const actions = {
-      buildableUnits: player.buildableUnits(tile),
-      canAttack: player.canAttack(tile),
+      canAttack: tile !== null && player.canAttack(tile),
+      buildableUnits: units === null ? [] : player.buildableUnits(tile, units),
       canSendEmojiAllPlayers: player.canSendEmoji(AllPlayers),
+      canEmbargoAll: player.canEmbargoAll(),
     } as PlayerActions;
 
-    if (this.game.hasOwner(tile)) {
+    if (tile !== null && this.game.hasOwner(tile)) {
       const other = this.game.owner(tile) as Player;
       actions.interaction = {
+        sharedBorder: player.sharesBorderWith(other),
+        canSendEmoji: player.canSendEmoji(other),
+        canTarget: player.canTarget(other),
+        canSendAllianceRequest: player.canSendAllianceRequest(other),
         canBreakAlliance: player.isAlliedWith(other),
         canDonateGold: player.canDonateGold(other),
         canDonateTroops: player.canDonateTroops(other),
         canEmbargo: !player.hasEmbargoAgainst(other),
-        canSendAllianceRequest: player.canSendAllianceRequest(other),
-        canSendEmoji: player.canSendEmoji(other),
-        canTarget: player.canTarget(other),
-        sharedBorder: player.sharesBorderWith(other),
+        allianceInfo: player.allianceInfo(other) ?? undefined,
       };
-      const alliance = player.allianceWith(other);
-      if (alliance) {
-        actions.interaction.allianceExpiresAt = alliance.expiresAt();
-      }
     }
 
     return actions;
@@ -220,28 +352,103 @@ export class GameRunner {
       throw new Error(`player with id ${playerID} not found`);
     }
     return {
-      borderTiles: player.borderTiles(),
+      // Copy into a plain Set: this result crosses the worker boundary via
+      // structured clone, which TileSet does not survive.
+      borderTiles: new Set(player.borderTiles()),
     } as PlayerBorderTiles;
   }
 
-  public attackAveragePosition(
+  public attackClusteredPositions(
     playerID: number,
-    attackID: string,
-  ): Cell | null {
+    attackID?: string,
+  ): { id: string; positions: { x: number; y: number }[] }[] {
     const player = this.game.playerBySmallID(playerID);
-    if (!player.isPlayer()) {
+    if (!player.isPlayer())
       throw new Error(`player with id ${playerID} not found`);
+    const all = [...player.outgoingAttacks(), ...player.incomingAttacks()];
+    const attacks = attackID ? all.filter((a) => a.id() === attackID) : all;
+
+    return attacks.map((a) => ({
+      id: a.id(),
+      positions: a.clusteredPositions().map((tile) => ({
+        x: this.game.map().x(tile),
+        y: this.game.map().y(tile),
+      })),
+    }));
+  }
+
+  /**
+   * Quiz-master admin actions. These mutate game state directly and are only
+   * reachable from the trusted local worker channel — never from intents.
+   */
+  public adminAction(action: {
+    action: "grant_city" | "add_troops" | "set_troops" | "add_gold";
+    clientID: ClientID;
+    x?: number;
+    y?: number;
+    level?: number;
+    amount?: number;
+  }): { ok: boolean; message: string } {
+    const player = this.game.playerByClientID(action.clientID);
+    if (player === null || !player.isPlayer()) {
+      return { ok: false, message: "player not found" };
     }
 
-    const condition = (a: Attack) => a.id() === attackID;
-    const attack =
-      player.outgoingAttacks().find(condition) ??
-      player.incomingAttacks().find(condition);
-    if (attack === undefined) {
-      return null;
+    switch (action.action) {
+      case "grant_city": {
+        if (action.x === undefined || action.y === undefined) {
+          return { ok: false, message: "missing tile" };
+        }
+        const ref = this.game.ref(action.x, action.y);
+        if (!this.game.isValidRef(ref)) {
+          return { ok: false, message: "invalid tile" };
+        }
+        // Nearest city unit to the clicked tile.
+        const cities = this.game.units(UnitType.City);
+        let best: (typeof cities)[number] | null = null;
+        let bestDist = Infinity;
+        for (const c of cities) {
+          if (c.isMarkedForDeletion() || c.isUnderConstruction()) continue;
+          const d = this.game.manhattanDist(c.tile(), ref);
+          if (d < bestDist) {
+            bestDist = d;
+            best = c;
+          }
+        }
+        if (best === null || bestDist > 12) {
+          return { ok: false, message: "no city near tile" };
+        }
+        // Conquer the city's tile first: PlayerExecution deletes structures
+        // whose tile has no player owner.
+        player.conquer(best.tile());
+        if (best.owner() !== player) {
+          player.captureUnit(best);
+        }
+        const level = Math.max(1, Math.min(10, action.level ?? 1));
+        (best as UnitImpl).setLevel(level);
+        return {
+          ok: true,
+          message: `granted city level ${level} to ${player.name()}`,
+        };
+      }
+      case "add_troops": {
+        const amount = Math.max(0, Math.floor(action.amount ?? 0));
+        player.addTroops(amount);
+        return { ok: true, message: `+${amount} troops` };
+      }
+      case "set_troops": {
+        const amount = Math.max(0, Math.floor(action.amount ?? 0));
+        player.setTroops(amount);
+        return { ok: true, message: `troops set to ${amount}` };
+      }
+      case "add_gold": {
+        const amount = BigInt(Math.max(0, Math.floor(action.amount ?? 0)));
+        player.addGold(amount);
+        return { ok: true, message: `+${amount} gold` };
+      }
+      default:
+        return { ok: false, message: "unknown action" };
     }
-
-    return attack.averagePosition();
   }
 
   public bestTransportShipSpawn(

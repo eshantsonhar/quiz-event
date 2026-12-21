@@ -1,35 +1,34 @@
-import { Execution, Game, Player, Unit, UnitType } from "../game/Game";
-import { TileRef } from "../game/GameMap";
+import { z } from "zod";
+import { Execution, Game, Unit } from "../game/Game";
+import { execSnapshotType } from "../snapshot/ExecutionSnapshot";
+import type {
+  ExecRecord,
+  SnapshotReader,
+  SnapshotWriter,
+} from "../snapshot/SnapshotContext";
+import { zRef } from "../snapshot/SnapshotType";
 
 export class MissileSiloExecution implements Execution {
   private active = true;
-  private mg: Game | undefined;
-  private silo: Unit | null = null;
+  private mg: Game;
+  private silo: Unit;
 
-  constructor(
-    private player: Player,
-    private readonly tile: TileRef,
-  ) {}
+  constructor(silo: Unit) {
+    this.silo = silo;
+  }
 
   init(mg: Game, ticks: number): void {
     this.mg = mg;
   }
 
   tick(ticks: number): void {
-    if (this.silo === null) {
-      const spawn = this.player.canBuild(UnitType.MissileSilo, this.tile);
-      if (spawn === false) {
-        console.warn(
-          `player ${this.player} cannot build missile silo at ${this.tile}`,
-        );
-        this.active = false;
-        return;
-      }
-      this.silo = this.player.buildUnit(UnitType.MissileSilo, spawn, {});
+    if (this.silo.isUnderConstruction()) {
+      return;
+    }
 
-      if (this.player !== this.silo.owner()) {
-        this.player = this.silo.owner();
-      }
+    if (!this.silo.isActive()) {
+      this.active = false;
+      return;
     }
 
     // frontTime is the time the earliest missile fired.
@@ -38,7 +37,6 @@ export class MissileSiloExecution implements Execution {
       return;
     }
 
-    if (this.mg === undefined) throw new Error("Not initialized");
     const cooldown =
       this.mg.config().SiloCooldown() - (this.mg.ticks() - frontTime);
 
@@ -54,4 +52,32 @@ export class MissileSiloExecution implements Execution {
   activeDuringSpawnPhase(): boolean {
     return false;
   }
+
+  snapshot(w: SnapshotWriter): ExecRecord {
+    return MissileSiloExecutionSnapshot.write({
+      active: this.active,
+      initialized: this.mg !== undefined,
+      silo: w.unit(this.silo),
+    });
+  }
+
+  restoreSnapshot(s: MissileSiloState, r: SnapshotReader): void {
+    this.active = s.active;
+    if (s.initialized) this.mg = r.game;
+    this.silo = r.unit(s.silo);
+  }
 }
+
+const MissileSiloStateSchema = z.object({
+  active: z.boolean(),
+  initialized: z.boolean(),
+  silo: zRef(),
+});
+type MissileSiloState = z.infer<typeof MissileSiloStateSchema>;
+
+export const MissileSiloExecutionSnapshot = execSnapshotType({
+  name: "MissileSilo",
+  version: 1,
+  schema: MissileSiloStateSchema,
+  cls: () => MissileSiloExecution,
+});

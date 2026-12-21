@@ -1,13 +1,11 @@
-import { GameMapLoader, MapData } from "./GameMapLoader";
 import { GameMapType } from "./Game";
-import { MapManifestSchema } from "./TerrainMapLoader";
+import { GameMapLoader, MapData } from "./GameMapLoader";
 
 export class FetchGameMapLoader implements GameMapLoader {
-  private readonly maps: Map<GameMapType, MapData>;
+  private maps: Map<GameMapType, MapData>;
 
   public constructor(
-    private readonly prefix: string,
-    private readonly cacheBuster?: string,
+    private readonly pathResolver: string | ((path: string) => string),
   ) {
     this.maps = new Map<GameMapType, MapData>();
   }
@@ -28,28 +26,32 @@ export class FetchGameMapLoader implements GameMapLoader {
     }
 
     const mapData = {
-      manifest: () => this.loadJsonFromUrl(this.url(fileName, "manifest.json")),
       mapBin: () => this.loadBinaryFromUrl(this.url(fileName, "map.bin")),
-      miniMapBin: () =>
-        this.loadBinaryFromUrl(this.url(fileName, "mini_map.bin")),
-      webpPath: async () => this.url(fileName, "thumbnail.webp"),
+      map4xBin: () => this.loadBinaryFromUrl(this.url(fileName, "map4x.bin")),
+      map16xBin: () => this.loadBinaryFromUrl(this.url(fileName, "map16x.bin")),
+      manifest: () => this.loadJsonFromUrl(this.url(fileName, "manifest.json")),
+      webpPath: this.url(fileName, "thumbnail.webp"),
+      layerPng: (layerId: string) =>
+        this.loadImageBitmap(this.url(fileName, `${layerId}.png`)),
     } satisfies MapData;
 
     this.maps.set(map, mapData);
     return mapData;
   }
 
-  private url(map: string, path: string) {
-    let url = `${this.prefix}/${map}/${path}`;
-
-    if (this.cacheBuster) {
-      url += `${url.includes("?") ? "&" : "?"}v=${this.cacheBuster}`;
+  private resolveUrl(path: string): string {
+    if (typeof this.pathResolver === "function") {
+      return this.pathResolver(path);
     }
+    return `${this.pathResolver}/${path}`;
+  }
 
-    return url;
+  private url(map: string, path: string) {
+    return this.resolveUrl(`${map}/${path}`);
   }
 
   private async loadBinaryFromUrl(url: string) {
+    const startTime = performance.now();
     const response = await fetch(url);
 
     if (!response.ok) {
@@ -57,6 +59,9 @@ export class FetchGameMapLoader implements GameMapLoader {
     }
 
     const data = await response.arrayBuffer();
+    console.log(
+      `[MapLoader] ${url}: ${(performance.now() - startTime).toFixed(0)}ms`,
+    );
     return new Uint8Array(data);
   }
 
@@ -67,6 +72,20 @@ export class FetchGameMapLoader implements GameMapLoader {
       throw new Error(`Failed to load ${url}: ${response.statusText}`);
     }
 
-    return response.json().then(MapManifestSchema.parse);
+    return response.json();
+  }
+
+  private async loadImageBitmap(url: string): Promise<ImageBitmap> {
+    const startTime = performance.now();
+    const response = await fetch(url);
+    if (!response.ok) {
+      throw new Error(`Failed to load ${url}: ${response.statusText}`);
+    }
+    const blob = await response.blob();
+    const bitmap = await createImageBitmap(blob);
+    console.log(
+      `[MapLoader] ${url}: ${(performance.now() - startTime).toFixed(0)}ms`,
+    );
+    return bitmap;
   }
 }

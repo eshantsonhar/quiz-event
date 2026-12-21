@@ -1,30 +1,31 @@
-import { Execution, Game, Player, Unit, UnitType } from "../game/Game";
+import { z } from "zod";
+import { Execution, Game, Unit } from "../game/Game";
+import { execSnapshotType } from "../snapshot/ExecutionSnapshot";
+import type {
+  ExecRecord,
+  SnapshotReader,
+  SnapshotWriter,
+} from "../snapshot/SnapshotContext";
+import { zInt, zRef } from "../snapshot/SnapshotType";
 import { ShellExecution } from "./ShellExecution";
-import { TileRef } from "../game/GameMap";
 
 export class DefensePostExecution implements Execution {
-  private mg: Game | undefined;
-  private post: Unit | null = null;
-  private active = true;
+  private mg: Game;
+  private active: boolean = true;
 
   private target: Unit | null = null;
   private lastShellAttack = 0;
 
-  private readonly alreadySentShell = new Set<Unit>();
+  private alreadySentShell = new Set<Unit>();
 
-  constructor(
-    private player: Player,
-    private readonly tile: TileRef,
-  ) {}
+  constructor(private post: Unit) {}
 
   init(mg: Game, ticks: number): void {
     this.mg = mg;
   }
 
   private shoot() {
-    if (this.post === null) return;
     if (this.target === null) return;
-    if (this.mg === undefined) throw new Error("Not initialized");
     const shellAttackRate = this.mg.config().defensePostShellAttackRate();
     if (this.mg.ticks() - this.lastShellAttack > shellAttackRate) {
       this.lastShellAttack = this.mg.ticks();
@@ -46,22 +47,14 @@ export class DefensePostExecution implements Execution {
   }
 
   tick(ticks: number): void {
-    if (this.post === null) {
-      const spawnTile = this.player.canBuild(UnitType.DefensePost, this.tile);
-      if (spawnTile === false) {
-        console.warn("cannot build Defense Post");
-        this.active = false;
-        return;
-      }
-      this.post = this.player.buildUnit(UnitType.DefensePost, spawnTile, {});
-    }
     if (!this.post.isActive()) {
       this.active = false;
       return;
     }
 
-    if (this.player !== this.post.owner()) {
-      this.player = this.post.owner();
+    // Do nothing while the structure is under construction
+    if (this.post.isUnderConstruction()) {
+      return;
     }
 
     if (this.target !== null && !this.target.isActive()) {
@@ -120,4 +113,41 @@ export class DefensePostExecution implements Execution {
   activeDuringSpawnPhase(): boolean {
     return false;
   }
+
+  snapshot(w: SnapshotWriter): ExecRecord {
+    return DefensePostExecutionSnapshot.write({
+      active: this.active,
+      initialized: this.mg !== undefined,
+      post: w.unit(this.post),
+      target: w.unitOrNull(this.target),
+      lastShellAttack: this.lastShellAttack,
+      alreadySentShell: [...this.alreadySentShell].map((u) => w.unit(u)),
+    });
+  }
+
+  restoreSnapshot(s: DefensePostState, r: SnapshotReader): void {
+    this.active = s.active;
+    if (s.initialized) this.mg = r.game;
+    this.post = r.unit(s.post);
+    this.target = r.unitOrNull(s.target);
+    this.lastShellAttack = s.lastShellAttack;
+    this.alreadySentShell = new Set(s.alreadySentShell.map((i) => r.unit(i)));
+  }
 }
+
+const DefensePostStateSchema = z.object({
+  active: z.boolean(),
+  initialized: z.boolean(),
+  post: zRef(),
+  target: zRef().nullable(),
+  lastShellAttack: zInt(),
+  alreadySentShell: z.array(zRef()),
+});
+type DefensePostState = z.infer<typeof DefensePostStateSchema>;
+
+export const DefensePostExecutionSnapshot = execSnapshotType({
+  name: "DefensePost",
+  version: 1,
+  schema: DefensePostStateSchema,
+  cls: () => DefensePostExecution,
+});

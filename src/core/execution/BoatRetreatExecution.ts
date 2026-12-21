@@ -1,10 +1,18 @@
+import { z } from "zod";
 import { Execution, Game, Player, UnitType } from "../game/Game";
+import { execSnapshotType } from "../snapshot/ExecutionSnapshot";
+import type {
+  ExecRecord,
+  SnapshotReader,
+  SnapshotWriter,
+} from "../snapshot/SnapshotContext";
+import { zInt, zPlayerRef } from "../snapshot/SnapshotType";
 
 export class BoatRetreatExecution implements Execution {
   private active = true;
   constructor(
-    private readonly player: Player,
-    private readonly unitID: number,
+    private player: Player,
+    private unitID: number,
   ) {}
 
   init(mg: Game, ticks: number): void {}
@@ -23,7 +31,7 @@ export class BoatRetreatExecution implements Execution {
       return;
     }
 
-    unit.orderBoatRetreat();
+    unit.updateTransportShipState({ isRetreating: true });
     this.active = false;
   }
 
@@ -38,4 +46,32 @@ export class BoatRetreatExecution implements Execution {
   activeDuringSpawnPhase(): boolean {
     return false;
   }
+
+  snapshot(w: SnapshotWriter): ExecRecord {
+    return BoatRetreatExecutionSnapshot.write({
+      active: this.active,
+      player: w.player(this.player),
+      unitID: this.unitID,
+    });
+  }
+
+  restoreSnapshot(s: BoatRetreatState, r: SnapshotReader): void {
+    this.active = s.active;
+    this.player = r.player(s.player);
+    this.unitID = s.unitID;
+  }
 }
+
+const BoatRetreatStateSchema = z.object({
+  active: z.boolean(),
+  player: zPlayerRef(),
+  unitID: zInt(),
+});
+type BoatRetreatState = z.infer<typeof BoatRetreatStateSchema>;
+
+export const BoatRetreatExecutionSnapshot = execSnapshotType({
+  name: "BoatRetreat",
+  version: 1,
+  schema: BoatRetreatStateSchema,
+  cls: () => BoatRetreatExecution,
+});

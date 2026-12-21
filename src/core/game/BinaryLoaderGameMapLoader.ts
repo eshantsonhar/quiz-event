@@ -1,17 +1,10 @@
-import { GameMapLoader, MapData } from "./GameMapLoader";
+import { assetUrl } from "../AssetUrls";
 import { GameMapType } from "./Game";
+import { GameMapLoader, MapData } from "./GameMapLoader";
 import { MapManifest } from "./TerrainMapLoader";
 
-export type BinModule = {
-  default: string;
-};
-
-type NationMapModule = {
-  default: MapManifest;
-};
-
 export class BinaryLoaderGameMapLoader implements GameMapLoader {
-  private readonly maps: Map<GameMapType, MapData>;
+  private maps: Map<GameMapType, MapData>;
 
   constructor() {
     this.maps = new Map<GameMapType, MapData>();
@@ -36,52 +29,46 @@ export class BinaryLoaderGameMapLoader implements GameMapLoader {
     );
     const fileName = key?.toLowerCase();
 
+    const loadBinary = (url: string) =>
+      fetch(url)
+        .then((res) => {
+          if (!res.ok) throw new Error(`Failed to load ${url}`);
+          return res.arrayBuffer();
+        })
+        .then((buf) => new Uint8Array(buf));
+
+    const mapAssetUrl = (path: string) => assetUrl(`maps/${fileName}/${path}`);
+
     const mapData = {
+      mapBin: this.createLazyLoader(() => loadBinary(mapAssetUrl("map.bin"))),
+      map4xBin: this.createLazyLoader(() =>
+        loadBinary(mapAssetUrl("map4x.bin")),
+      ),
+      map16xBin: this.createLazyLoader(() =>
+        loadBinary(mapAssetUrl("map16x.bin")),
+      ),
       manifest: this.createLazyLoader(() =>
-        (
-          import(
-            `../../../resources/maps/${fileName}/manifest.json`
-          ) as Promise<NationMapModule>
-        ).then((m) => m.default),
+        fetch(mapAssetUrl("manifest.json")).then((res) => {
+          if (!res.ok) {
+            throw new Error(`Failed to load ${mapAssetUrl("manifest.json")}`);
+          }
+          return res.json() as Promise<MapManifest>;
+        }),
       ),
-      mapBin: this.createLazyLoader(() =>
-        (
-          import(
-            `!!binary-loader!../../../resources/maps/${fileName}/map.bin`
-          ) as Promise<BinModule>
-        ).then((m) => this.toUInt8Array(m.default)),
-      ),
-      miniMapBin: this.createLazyLoader(() =>
-        (
-          import(
-            `!!binary-loader!../../../resources/maps/${fileName}/mini_map.bin`
-          ) as Promise<BinModule>
-        ).then((m) => this.toUInt8Array(m.default)),
-      ),
-      webpPath: this.createLazyLoader(() =>
-        (
-          import(
-            `../../../resources/maps/${fileName}/thumbnail.webp`
-          ) as Promise<{ default: string }>
-        ).then((m) => m.default),
-      ),
+      webpPath: mapAssetUrl("thumbnail.webp"),
+      layerPng: (layerId: string) =>
+        fetch(mapAssetUrl(`${layerId}.png`))
+          .then((res) => {
+            if (!res.ok)
+              throw new Error(
+                `Failed to load ${mapAssetUrl(`${layerId}.png`)}`,
+              );
+            return res.blob();
+          })
+          .then((blob) => createImageBitmap(blob)),
     } satisfies MapData;
 
     this.maps.set(map, mapData);
     return mapData;
-  }
-
-  /**
-   * Converts a given string into a UInt8Array where each character in the string
-   * is represented as an 8-bit unsigned integer.
-   */
-  private toUInt8Array(data: string) {
-    const rawData = new Uint8Array(data.length);
-
-    for (let i = 0; i < data.length; i++) {
-      rawData[i] = data.charCodeAt(i);
-    }
-
-    return rawData;
   }
 }

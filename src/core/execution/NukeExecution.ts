@@ -1,47 +1,69 @@
+import { z } from "zod";
+import { atan2 } from "../DetMath";
 import {
   Execution,
   Game,
+  isUnit,
   MessageType,
   Player,
+  Structures,
   TerraNullius,
   TrajectoryTile,
   Unit,
   UnitType,
-  isStructureType,
 } from "../game/Game";
-import { NukeType } from "../StatsSchemas";
-import { ParabolaPathFinder } from "../pathfinding/PathFinding";
-import { PseudoRandom } from "../PseudoRandom";
 import { TileRef } from "../game/GameMap";
+import { UniversalPathFinding } from "../pathfinding/PathFinder";
+import { ParabolaUniversalPathFinder } from "../pathfinding/PathFinder.Parabola";
+import { PathStatus } from "../pathfinding/types";
+import { PseudoRandom } from "../PseudoRandom";
+import { UnitTypeSchema } from "../snapshot/CommonSchemas";
+import { execSnapshotType } from "../snapshot/ExecutionSnapshot";
+import {
+  ParabolaSchema,
+  parabolaState,
+  restoreParabola,
+} from "../snapshot/PathfinderSnapshots";
+import type {
+  ExecRecord,
+  SnapshotReader,
+  SnapshotWriter,
+} from "../snapshot/SnapshotContext";
+import { zInt, zNum, zPlayerRef, zRef, zTile } from "../snapshot/SnapshotType";
+import { NukeType } from "../StatsSchemas";
+import { listNukeBreakAlliance } from "./Util";
 
 const SPRITE_RADIUS = 16;
 
 export class NukeExecution implements Execution {
   private active = true;
-  private mg: Game | undefined;
+  private mg: Game;
   private nuke: Unit | null = null;
   private tilesToDestroyCache: Set<TileRef> | undefined;
-  private pathFinder: ParabolaPathFinder | undefined;
+  private pathFinder: ParabolaUniversalPathFinder;
 
   constructor(
-    private readonly nukeType: NukeType,
-    private readonly player: Player,
-    private readonly dst: TileRef,
+    private nukeType: NukeType,
+    private player: Player,
+    private dst: TileRef,
     private src?: TileRef | null,
-    private speed = -1,
+    private speed: number = -1,
     private waitTicks = 0,
+    private rocketDirectionUp: boolean = true,
   ) {}
 
   init(mg: Game, ticks: number): void {
     this.mg = mg;
     if (this.speed === -1) {
-      this.speed = this.mg.config().defaultNukeSpeed();
+      this.speed = this.mg.config().nukeSpeed(this.nukeType);
     }
-    this.pathFinder = new ParabolaPathFinder(mg);
+    this.pathFinder = UniversalPathFinding.Parabola(mg, {
+      increment: this.speed,
+      directionUp: this.rocketDirectionUp,
+    });
   }
 
   public target(): Player | TerraNullius {
-    if (this.mg === undefined) throw new Error("Not initialized");
     return this.mg.owner(this.dst);
   }
 
@@ -52,72 +74,164 @@ export class NukeExecution implements Execution {
     if (this.nuke === null) {
       throw new Error("Not initialized");
     }
-    if (this.mg === undefined) throw new Error("Not initialized");
     const magnitude = this.mg.config().nukeMagnitudes(this.nuke.type());
     const rand = new PseudoRandom(this.mg.ticks());
     const inner2 = magnitude.inner * magnitude.inner;
     const outer2 = magnitude.outer * magnitude.outer;
-    this.tilesToDestroyCache = this.mg.bfs(this.dst, (_, n: TileRef) => {
-      const d2 = this.mg?.euclideanDistSquared(this.dst, n) ?? 0;
-      return d2 <= outer2 && (d2 <= inner2 || rand.chance(2));
-    });
+
+    if (this.mg.config().waterNukes()) {
+      // Smooth irregular boundary for water nukes.
+      // Generate random radii at angular samples, then smooth them so the
+      // boundary undulates gently instead of creating spiky flower shapes.
+      // This avoids scattered land pixels that players would have to boat
+      // to individually in order to reclaim.
+      const NUM_SAMPLES = 16;
+      const radiiSq: number[] = new Array(NUM_SAMPLES);
+      for (let i = 0; i < NUM_SAMPLES; i++) {
+        radiiSq[i] = rand.nextFloat(inner2, outer2);
+      }
+      // Smooth the ring: 1 light pass (60% original, 20% each neighbour)
+      const prev = [...radiiSq];
+      for (let i = 0; i < NUM_SAMPLES; i++) {
+        const l = (i - 1 + NUM_SAMPLES) % NUM_SAMPLES;
+        const r = (i + 1) % NUM_SAMPLES;
+        radiiSq[i] = prev[i] * 0.6 + prev[l] * 0.2 + prev[r] * 0.2;
+      }
+
+      const cx = this.mg.x(this.dst);
+      const cy = this.mg.y(this.dst);
+      const outer = magnitude.outer;
+
+      const result = new Set<TileRef>();
+      const x0 = Math.max(0, cx - outer);
+      const y0 = Math.max(0, cy - outer);
+      const x1 = Math.min(this.mg.width() - 1, cx + outer);
+      const y1 = Math.min(this.mg.height() - 1, cy + outer);
+      for (let py = y0; py <= y1; py++) {
+        for (let px = x0; px <= x1; px++) {
+          const dx = px - cx;
+          const dy = py - cy;
+          const d2 = dx * dx + dy * dy;
+          if (d2 > outer2) continue;
+          if (d2 > inner2) {
+            const angle = atan2(dy, dx) + Math.PI; // [0, 2π]
+            const t = (angle / (2 * Math.PI)) * NUM_SAMPLES;
+            const i0 = Math.floor(t) % NUM_SAMPLES;
+            const i1 = (i0 + 1) % NUM_SAMPLES;
+            const frac = t - Math.floor(t);
+            const threshold = radiiSq[i0] * (1 - frac) + radiiSq[i1] * frac;
+            if (d2 > threshold) continue;
+          }
+          const tile = this.mg.ref(px, py);
+          if (this.mg.isImpassable(tile)) continue;
+          result.add(tile);
+        }
+      }
+      this.tilesToDestroyCache = result;
+    } else {
+      this.tilesToDestroyCache = this.mg.bfs(this.dst, (_, n: TileRef) => {
+        const d2 = this.mg?.euclideanDistSquared(this.dst, n) ?? 0;
+        return (
+          d2 <= outer2 &&
+          (d2 <= inner2 || rand.chance(2)) &&
+          !this.mg.isImpassable(n)
+        );
+      });
+    }
     return this.tilesToDestroyCache;
   }
 
-  private maybeBreakAlliances(toDestroy: Set<TileRef>) {
-    if (this.mg === undefined) throw new Error("Not initialized");
+  /**
+   * Break alliances with players significantly affected by the nuke strike.
+   * Uses weighted tile counting (inner=1, outer=0.5) OR if any allied structure would be destroyed.
+   */
+  private maybeBreakAlliances() {
     if (this.nuke === null) {
       throw new Error("Not initialized");
     }
-    const attacked = new Map<Player, number>();
-    for (const tile of toDestroy) {
-      const owner = this.mg.owner(tile);
-      if (owner.isPlayer()) {
-        const prev = attacked.get(owner) ?? 0;
-        attacked.set(owner, prev + 1);
+    if (this.nuke.type() === UnitType.MIRVWarhead) {
+      // MIRV warheads shouldn't break alliances
+      return;
+    }
+
+    const magnitude = this.mg.config().nukeMagnitudes(this.nuke.type());
+
+    const playersToBreakAllianceWith = listNukeBreakAlliance({
+      game: this.mg,
+      targetTile: this.dst,
+      magnitude,
+      threshold: this.mg.config().nukeAllianceBreakThreshold(),
+    });
+
+    // Automatically reject incoming alliance requests.
+    for (const incoming of this.player.incomingAllianceRequests()) {
+      if (playersToBreakAllianceWith.has(incoming.requestor().smallID())) {
+        incoming.reject();
       }
     }
 
-    const threshold = this.mg.config().nukeAllianceBreakThreshold();
-    for (const [other, tilesDestroyed] of attacked) {
-      if (
-        tilesDestroyed > threshold &&
-        this.nuke.type() !== UnitType.MIRVWarhead
-      ) {
-        // Mirv warheads shouldn't break alliances
-        const alliance = this.player.allianceWith(other);
-        if (alliance !== null) {
-          this.player.breakAlliance(alliance);
-        }
-        if (other !== this.player) {
-          other.updateRelation(this.player, -100);
-        }
+    for (const playerSmallId of playersToBreakAllianceWith) {
+      const attackedPlayer = this.mg.playerBySmallID(playerSmallId);
+      if (!attackedPlayer.isPlayer()) {
+        continue;
+      }
+
+      // Resolves exploit of alliance breaking in which a pending alliance request
+      // was accepted in the middle of a missile attack.
+      const outgoingAllianceRequest = attackedPlayer
+        .incomingAllianceRequests()
+        .find((ar) => ar.requestor() === this.player);
+      if (outgoingAllianceRequest) {
+        outgoingAllianceRequest.reject();
+        continue;
+      }
+
+      const alliance = this.player.allianceWith(attackedPlayer);
+      if (alliance !== null) {
+        this.player.breakAlliance(alliance);
+      }
+      if (attackedPlayer !== this.player) {
+        attackedPlayer.updateRelation(this.player, -100);
       }
     }
   }
 
   tick(ticks: number): void {
-    if (this.mg === undefined) throw new Error("Not initialized");
-    if (this.pathFinder === undefined) throw new Error("Not initialized");
     if (this.nuke === null) {
-      const spawn = this.src ?? this.player.canBuild(this.nukeType, this.dst);
+      const spawn = this.player.canBuild(this.nukeType, this.dst);
       if (spawn === false) {
-        console.warn("cannot build Nuke");
+        console.warn(`cannot build Nuke`);
         this.active = false;
         return;
       }
-      this.src = spawn;
-      this.pathFinder.computeControlPoints(
-        spawn,
-        this.dst,
-        this.speed,
-        this.nukeType !== UnitType.MIRVWarhead,
-      );
-      this.nuke = this.player.buildUnit(this.nukeType, spawn, {
+      // The launch tile can be overridden by the caller (e.g. MIRV warheads
+      // launch from the MIRV separation point, not a silo).
+      this.src ??= spawn;
+      const silo = this.player
+        .units(UnitType.MissileSilo)
+        .find((silo) => silo.tile() === spawn);
+      // Stacked purchases launch several nukes across ticks; delay each missile
+      // so launches from the same silo trail each other instead of overlapping,
+      // need to check the entire queue because even if nukes have waitticks,
+      // the silo queue will be filled with the same tick.
+      if (silo !== undefined) {
+        let lastDep = 0;
+        for (const launchTick of silo.missileTimerQueue()) {
+          lastDep = Math.max(launchTick + 1, lastDep + 1);
+        }
+        if (lastDep > this.mg.ticks()) {
+          this.waitTicks += lastDep - this.mg.ticks();
+        }
+      }
+      this.nuke = this.player.buildUnit(this.nukeType, this.src, {
         targetTile: this.dst,
         trajectory: this.getTrajectory(this.dst),
       });
-      this.maybeBreakAlliances(this.tilesToDestroy());
+      this.nuke.updateNukeState({ waitTicks: this.waitTicks });
+      this.recordMotionPlan(ticks);
+      if (this.nuke.type() !== UnitType.MIRVWarhead) {
+        this.maybeBreakAlliances();
+      }
       if (this.mg.hasOwner(this.dst)) {
         const target = this.mg.owner(this.dst);
         if (!target.isPlayer()) {
@@ -126,7 +240,7 @@ export class NukeExecution implements Execution {
           this.mg.displayIncomingUnit(
             this.nuke.id(),
             // TODO TranslateText
-            `${this.player.name()} - atom bomb inbound`,
+            `${this.player.displayName()} - atom bomb inbound`,
             MessageType.NUKE_INBOUND,
             target.id(),
           );
@@ -134,20 +248,20 @@ export class NukeExecution implements Execution {
           this.mg.displayIncomingUnit(
             this.nuke.id(),
             // TODO TranslateText
-            `${this.player.name()} - hydrogen bomb inbound`,
+            `${this.player.displayName()} - hydrogen bomb inbound`,
             MessageType.HYDROGEN_BOMB_INBOUND,
             target.id(),
           );
         }
 
+        if (this.nukeType === UnitType.MIRV) {
+          this.mg.recordMirvLaunch();
+        }
         // Record stats
         this.mg.stats().bombLaunch(this.player, target, this.nukeType);
       }
 
       // after sending a nuke set the missilesilo on cooldown
-      const silo = this.player
-        .units(UnitType.MissileSilo)
-        .find((silo) => silo.tile() === spawn);
       if (silo) {
         silo.launch();
       }
@@ -156,24 +270,40 @@ export class NukeExecution implements Execution {
 
     // make the nuke unactive if it was intercepted
     if (!this.nuke.isActive()) {
-      console.log("Nuke destroyed before reaching target");
       this.active = false;
       return;
     }
 
     if (this.waitTicks > 0) {
-      this.waitTicks--;
+      this.nuke.updateNukeState({ waitTicks: --this.waitTicks });
       return;
     }
 
     // Move to next tile
-    const nextTile = this.pathFinder.nextTile(this.speed);
-    if (nextTile === true) {
-      this.detonate();
-      return;
-    } else {
+    const result = this.pathFinder.next(this.src!, this.dst, this.speed);
+
+    if (result.status === PathStatus.COMPLETE) {
+      // move it afterward for visual effect
+      this.nuke.move(result.node);
+
+      // Check for very close SAM missiles that are targeting this.
+      // The SAM logic should be the main source of truth, since missiles can skip pixels
+      // and be affected by execution order
+      const shouldBeDestroyed =
+        this.mg.nearbyUnits(
+          this.dst,
+          this.mg.config().defaultSamMissileSpeed(),
+          UnitType.SAMMissile,
+          ({ unit }) => {
+            if (!isUnit(unit) || unit.owner() === this.nuke?.owner())
+              return false;
+            return unit.targetUnit()?.id() === this.nuke?.id();
+          },
+        ).length >= 1;
+      if (!shouldBeDestroyed) this.detonate();
+    } else if (result.status === PathStatus.NEXT) {
       this.updateNukeTargetable();
-      this.nuke.move(nextTile);
+      this.nuke.move(result.node);
       // Update index so SAM can interpolate future position
       this.nuke.setTrajectoryIndex(this.pathFinder.currentIndex());
     }
@@ -183,18 +313,46 @@ export class NukeExecution implements Execution {
     return this.nuke;
   }
 
+  /**
+   * Record a motion plan so the client can derive the nuke's position each
+   * tick instead of receiving per-tick unit updates (see TradeShipExecution).
+   * Replays a separate pathfinder because the curve's cached points don't
+   * advance exactly one index per tick — the plan path must be the exact
+   * tile sequence that movement's `next()` calls will produce.
+   */
+  private recordMotionPlan(ticks: number): void {
+    if (this.nuke === null || this.src === undefined || this.src === null) {
+      return;
+    }
+    const pathFinder = UniversalPathFinding.Parabola(this.mg, {
+      increment: this.speed,
+      directionUp: this.rocketDirectionUp,
+    });
+    const path: TileRef[] = [this.src];
+    let result = pathFinder.next(this.src, this.dst, this.speed);
+    while (result.status === PathStatus.NEXT) {
+      path.push(result.node);
+      result = pathFinder.next(this.src, this.dst, this.speed);
+    }
+    this.mg.recordMotionPlan({
+      kind: "grid",
+      unitId: this.nuke.id(),
+      planId: 1,
+      startTick: ticks + this.waitTicks + 1,
+      ticksPerStep: 1,
+      path,
+    });
+  }
+
   private getTrajectory(target: TileRef): TrajectoryTile[] {
-    if (this.mg === undefined) throw new Error("Not initialized");
-    if (this.pathFinder === undefined) throw new Error("Not initialized");
     const trajectoryTiles: TrajectoryTile[] = [];
     const targetRangeSquared =
       this.mg.config().defaultNukeTargetableRange() ** 2;
-    const allTiles: TileRef[] = this.pathFinder.allTiles();
+    const allTiles = this.pathFinder.findPath(this.src!, target) ?? [];
     for (const tile of allTiles) {
-      const targetable = this.isTargetable(target, tile, targetRangeSquared);
       trajectoryTiles.push({
-        targetable,
         tile,
+        targetable: this.isTargetable(target, tile, targetRangeSquared),
       });
     }
 
@@ -206,7 +364,6 @@ export class NukeExecution implements Execution {
     nukeTile: TileRef,
     targetRangeSquared: number,
   ): boolean {
-    if (this.mg === undefined) throw new Error("Not initialized");
     return (
       this.mg.euclideanDistSquared(nukeTile, targetTile) < targetRangeSquared ||
       (this.src !== undefined &&
@@ -219,86 +376,109 @@ export class NukeExecution implements Execution {
     if (this.nuke === null || this.nuke.targetTile() === undefined) {
       return;
     }
-    if (this.mg === undefined) throw new Error("Not initialized");
     const targetRangeSquared =
       this.mg.config().defaultNukeTargetableRange() ** 2;
     const targetTile = this.nuke.targetTile();
-    if (targetTile === undefined) return;
     this.nuke.setTargetable(
-      this.isTargetable(targetTile, this.nuke.tile(), targetRangeSquared),
+      this.isTargetable(targetTile!, this.nuke.tile(), targetRangeSquared),
     );
   }
 
   private detonate() {
-    if (this.mg === undefined) throw new Error("Not initialized");
     if (this.nuke === null) {
       throw new Error("Not initialized");
     }
 
-    const magnitude = this.mg.config().nukeMagnitudes(this.nuke.type());
+    const mg = this.mg;
+    const config = mg.config();
+
+    const magnitude = config.nukeMagnitudes(this.nuke.type());
     const toDestroy = this.tilesToDestroy();
-    this.maybeBreakAlliances(toDestroy);
 
-    const maxTroops = this.target().isPlayer()
-      ? this.mg.config().maxTroops(this.target() as Player)
-      : 1;
-
+    // Retrieve all impacted players and the number of tiles
+    const tilesPerPlayers = new Map<Player, number>();
     for (const tile of toDestroy) {
-      const owner = this.mg.owner(tile);
+      const owner = mg.owner(tile);
       if (owner.isPlayer()) {
         owner.relinquish(tile);
-        owner.removeTroops(
-          this.mg
-            .config()
-            .nukeDeathFactor(
-              this.nukeType,
-              owner.troops(),
-              owner.numTilesOwned(),
-              maxTroops,
-            ),
-        );
-        owner.outgoingAttacks().forEach((attack) => {
-          const deaths =
-            this.mg
-              ?.config()
-              .nukeDeathFactor(
-                this.nukeType,
-                attack.troops(),
-                owner.numTilesOwned(),
-                maxTroops,
-              ) ?? 0;
-          attack.setTroops(attack.troops() - deaths);
-        });
-        owner.units(UnitType.TransportShip).forEach((attack) => {
-          const deaths =
-            this.mg
-              ?.config()
-              .nukeDeathFactor(
-                this.nukeType,
-                attack.troops(),
-                owner.numTilesOwned(),
-                maxTroops,
-              ) ?? 0;
-          attack.setTroops(attack.troops() - deaths);
-        });
+        tilesPerPlayers.set(owner, (tilesPerPlayers.get(owner) ?? 0) + 1);
       }
 
-      if (this.mg.isLand(tile)) {
-        this.mg.setFallout(tile, true);
+      // Queue land tiles for batched water conversion
+      if (mg.isLand(tile)) {
+        mg.queueWaterConversion(tile);
+      }
+
+      // Record every tile in the blast radius for nukeable layer destruction.
+      mg.queueNukeImpact(tile);
+    }
+
+    // Then compute the explosion effect on each player
+    for (const [player, numImpactedTiles] of tilesPerPlayers) {
+      const tilesBeforeNuke = player.numTilesOwned() + numImpactedTiles;
+      const transportShips = player.units(UnitType.TransportShip);
+      const transportShipTroops = new Map<Unit, number>();
+      for (const unit of transportShips) {
+        transportShipTroops.set(unit, unit.troops());
+      }
+      const outgoingAttacks = player.outgoingAttacks();
+      const maxTroops = config.maxTroops(player);
+      // nukeDeathFactor could compute the complete fallout in a single call instead
+      for (let i = 0; i < numImpactedTiles; i++) {
+        // Diminishing effect as each affected tile has been nuked
+        const numTilesLeft = tilesBeforeNuke - i;
+        player.removeTroops(
+          config.nukeDeathFactor(
+            this.nukeType,
+            player.troops(),
+            numTilesLeft,
+            maxTroops,
+          ),
+        );
+        for (const attack of outgoingAttacks) {
+          const attackTroops = attack.troops();
+          const deaths = config.nukeDeathFactor(
+            this.nukeType,
+            attackTroops,
+            numTilesLeft,
+            maxTroops,
+          );
+          attack.setTroops(attackTroops - deaths);
+        }
+        for (const unit of transportShips) {
+          const unitTroops = transportShipTroops.get(unit) ?? unit.troops();
+          const deaths = config.nukeDeathFactor(
+            this.nukeType,
+            unitTroops,
+            numTilesLeft,
+            maxTroops,
+          );
+          transportShipTroops.set(unit, Math.max(0, unitTroops - deaths));
+        }
+      }
+      for (const [unit, troops] of transportShipTroops) {
+        unit.setTroops(troops);
       }
     }
 
     const outer2 = magnitude.outer * magnitude.outer;
-    for (const unit of this.mg.units()) {
+    const dst = this.dst;
+    for (const unit of mg.units()) {
+      const type = unit.type();
       if (
-        unit.type() !== UnitType.AtomBomb &&
-        unit.type() !== UnitType.HydrogenBomb &&
-        unit.type() !== UnitType.MIRVWarhead &&
-        unit.type() !== UnitType.MIRV
+        type === UnitType.AtomBomb ||
+        type === UnitType.HydrogenBomb ||
+        type === UnitType.MIRVWarhead ||
+        type === UnitType.MIRV ||
+        type === UnitType.SAMMissile
       ) {
-        if (this.mg.euclideanDistSquared(this.dst, unit.tile()) < outer2) {
-          unit.delete(true, this.player);
-        }
+        continue;
+      }
+      if (mg.euclideanDistSquared(dst, unit.tile()) < outer2) {
+        // treatAFKFriendly matches warship targeting: a disconnected
+        // teammate's or ally's units are still not kills.
+        const friendly = this.player.isFriendly(unit.owner(), true);
+        unit.delete(true, friendly ? undefined : this.player);
       }
     }
 
@@ -307,6 +487,27 @@ export class NukeExecution implements Execution {
     this.nuke.setReachedTarget();
     this.nuke.delete(false);
 
+    if (
+      this.nukeType === UnitType.AtomBomb ||
+      this.nukeType === UnitType.HydrogenBomb
+    ) {
+      const messageKey =
+        this.nukeType === UnitType.AtomBomb
+          ? "events_display.atom_bomb_detonated"
+          : "events_display.hydrogen_bomb_detonated";
+      for (const [impactedPlayer] of tilesPerPlayers) {
+        mg.displayMessage(
+          messageKey,
+          MessageType.NUKE_DETONATED,
+          impactedPlayer.id(),
+          undefined,
+          { name: this.player.displayName() },
+          undefined,
+          this.player.id(),
+        );
+      }
+    }
+
     // Record stats
     this.mg
       .stats()
@@ -314,16 +515,22 @@ export class NukeExecution implements Execution {
   }
 
   private redrawBuildings(range: number) {
-    if (this.mg === undefined) throw new Error("Not initialized");
     const rangeSquared = range * range;
     for (const unit of this.mg.units()) {
-      if (isStructureType(unit.type())) {
+      if (Structures.has(unit.type())) {
         if (
           this.mg.euclideanDistSquared(this.dst, unit.tile()) < rangeSquared
         ) {
           unit.touch();
         }
       }
+    }
+  }
+
+  cancel(): void {
+    this.active = false;
+    if (this.nuke !== null && this.nuke.isActive()) {
+      this.nuke.delete(false);
     }
   }
 
@@ -338,4 +545,60 @@ export class NukeExecution implements Execution {
   activeDuringSpawnPhase(): boolean {
     return false;
   }
+
+  // tilesToDestroyCache is not stored: it is filled and read within the
+  // detonation tick, after which the execution is inactive.
+  snapshot(w: SnapshotWriter): ExecRecord {
+    return NukeExecutionSnapshot.write({
+      active: this.active,
+      // mg and the pathfinder are both set by init.
+      pathFinder: this.mg === undefined ? null : parabolaState(this.pathFinder),
+      nuke: w.unitOrNull(this.nuke),
+      nukeType: this.nukeType,
+      player: w.player(this.player),
+      dst: this.dst,
+      src: this.src,
+      speed: this.speed,
+      waitTicks: this.waitTicks,
+      rocketDirectionUp: this.rocketDirectionUp,
+    });
+  }
+
+  restoreSnapshot(s: NukeState, r: SnapshotReader): void {
+    this.active = s.active;
+    if (s.pathFinder !== null) {
+      this.mg = r.game;
+      this.pathFinder = restoreParabola(r.game, s.pathFinder);
+    }
+    this.nuke = r.unitOrNull(s.nuke);
+    this.nukeType = s.nukeType as NukeType;
+    this.player = r.player(s.player);
+    this.dst = s.dst;
+    this.src = s.src;
+    this.speed = s.speed;
+    this.waitTicks = s.waitTicks;
+    this.rocketDirectionUp = s.rocketDirectionUp;
+  }
 }
+
+const NukeStateSchema = z.object({
+  active: z.boolean(),
+  pathFinder: ParabolaSchema.nullable(),
+  nuke: zRef().nullable(),
+  nukeType: UnitTypeSchema,
+  player: zPlayerRef(),
+  dst: zTile(),
+  // undefined and null both mean "launch from a silo"; kept apart as given.
+  src: zTile().nullable().optional(),
+  speed: zNum(),
+  waitTicks: zInt(),
+  rocketDirectionUp: z.boolean(),
+});
+type NukeState = z.infer<typeof NukeStateSchema>;
+
+export const NukeExecutionSnapshot = execSnapshotType({
+  name: "Nuke",
+  version: 1,
+  schema: NukeStateSchema,
+  cls: () => NukeExecution,
+});

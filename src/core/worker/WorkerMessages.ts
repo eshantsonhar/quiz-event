@@ -1,134 +1,206 @@
-import { ClientID, GameStartInfo, Turn } from "../Schemas";
 import {
+  BuildableUnit,
   PlayerActions,
   PlayerBorderTiles,
+  PlayerBuildableUnitType,
   PlayerID,
   PlayerProfile,
 } from "../game/Game";
-import { GameUpdateViewData } from "../game/GameUpdates";
 import { TileRef } from "../game/GameMap";
+import { ErrorUpdate, GameUpdateViewData } from "../game/GameUpdates";
+import { ClientID, GameStartInfo, Turn } from "../Schemas";
 
 export type WorkerMessageType =
-  | "heartbeat"
   | "init"
   | "initialized"
   | "turn"
   | "game_update"
+  | "game_update_batch"
+  | "game_error"
   | "player_actions"
   | "player_actions_result"
+  | "player_actions_error"
+  | "player_buildables"
+  | "player_buildables_result"
   | "player_profile"
   | "player_profile_result"
   | "player_border_tiles"
   | "player_border_tiles_result"
-  | "attack_average_position"
-  | "attack_average_position_result"
+  | "attack_clustered_positions"
+  | "attack_clustered_positions_result"
   | "transport_ship_spawn"
-  | "transport_ship_spawn_result";
+  | "transport_ship_spawn_result"
+  | "snapshot"
+  | "snapshot_result"
+  | "admin_action"
+  | "admin_result";
 
 // Base interface for all messages
-type BaseWorkerMessage = {
+interface BaseWorkerMessage {
   type: WorkerMessageType;
   id?: string;
-};
-
-export type HeartbeatMessage = {
-  type: "heartbeat";
-} & BaseWorkerMessage;
+}
 
 // Messages from main thread to worker
-export type InitMessage = {
+export interface InitMessage extends BaseWorkerMessage {
   type: "init";
   gameStartInfo: GameStartInfo;
-  clientID: ClientID;
-} & BaseWorkerMessage;
+  clientID: ClientID | undefined;
+  cdnBase: string;
+  /** Resume from this game snapshot instead of starting a new game. */
+  snapshot?: Uint8Array;
+}
 
-export type TurnMessage = {
+export interface TurnMessage extends BaseWorkerMessage {
   type: "turn";
   turn: Turn;
-} & BaseWorkerMessage;
+}
 
 // Messages from worker to main thread
-export type InitializedMessage = {
+export interface InitializedMessage extends BaseWorkerMessage {
   type: "initialized";
-} & BaseWorkerMessage;
+}
 
-export type GameUpdateMessage = {
+export interface GameUpdateMessage extends BaseWorkerMessage {
   type: "game_update";
   gameUpdate: GameUpdateViewData;
-} & BaseWorkerMessage;
+}
 
-export type PlayerActionsMessage = {
+export interface GameUpdateBatchMessage extends BaseWorkerMessage {
+  type: "game_update_batch";
+  gameUpdates: GameUpdateViewData[];
+}
+
+export interface GameErrorMessage extends BaseWorkerMessage {
+  type: "game_error";
+  error: ErrorUpdate;
+}
+
+export interface PlayerActionsMessage extends BaseWorkerMessage {
   type: "player_actions";
   playerID: PlayerID;
-  x: number;
-  y: number;
-} & BaseWorkerMessage;
+  x?: number;
+  y?: number;
+  units?: readonly PlayerBuildableUnitType[] | null;
+}
 
-export type PlayerActionsResultMessage = {
+export interface PlayerActionsResultMessage extends BaseWorkerMessage {
   type: "player_actions_result";
   result: PlayerActions;
-} & BaseWorkerMessage;
+}
 
-export type PlayerProfileMessage = {
+export interface PlayerActionsErrorMessage extends BaseWorkerMessage {
+  type: "player_actions_error";
+  error: string;
+}
+
+export interface PlayerBuildablesMessage extends BaseWorkerMessage {
+  type: "player_buildables";
+  playerID: PlayerID;
+  x?: number;
+  y?: number;
+  units?: readonly PlayerBuildableUnitType[];
+}
+
+export interface PlayerBuildablesResultMessage extends BaseWorkerMessage {
+  type: "player_buildables_result";
+  result: BuildableUnit[];
+}
+
+export interface PlayerProfileMessage extends BaseWorkerMessage {
   type: "player_profile";
   playerID: number;
-} & BaseWorkerMessage;
+}
 
-export type PlayerProfileResultMessage = {
+export interface PlayerProfileResultMessage extends BaseWorkerMessage {
   type: "player_profile_result";
   result: PlayerProfile;
-} & BaseWorkerMessage;
+}
 
-export type PlayerBorderTilesMessage = {
+export interface PlayerBorderTilesMessage extends BaseWorkerMessage {
   type: "player_border_tiles";
   playerID: PlayerID;
-} & BaseWorkerMessage;
+}
 
-export type PlayerBorderTilesResultMessage = {
+export interface PlayerBorderTilesResultMessage extends BaseWorkerMessage {
   type: "player_border_tiles_result";
   result: PlayerBorderTiles;
-} & BaseWorkerMessage;
+}
 
-export type AttackAveragePositionMessage = {
-  type: "attack_average_position";
+export interface AttackClusteredPositionsMessage extends BaseWorkerMessage {
+  type: "attack_clustered_positions";
   playerID: number;
-  attackID: string;
-} & BaseWorkerMessage;
+  attackID?: string;
+}
 
-export type AttackAveragePositionResultMessage = {
-  type: "attack_average_position_result";
-  x: number | null;
-  y: number | null;
-} & BaseWorkerMessage;
+export interface AttackClusteredPositionsResultMessage extends BaseWorkerMessage {
+  type: "attack_clustered_positions_result";
+  attacks: { id: string; positions: { x: number; y: number }[] }[];
+}
 
-export type TransportShipSpawnMessage = {
+export interface TransportShipSpawnMessage extends BaseWorkerMessage {
   type: "transport_ship_spawn";
   playerID: PlayerID;
   targetTile: TileRef;
-} & BaseWorkerMessage;
+}
 
-export type TransportShipSpawnResultMessage = {
+export interface TransportShipSpawnResultMessage extends BaseWorkerMessage {
   type: "transport_ship_spawn_result";
   result: TileRef | false;
-} & BaseWorkerMessage;
+}
+
+export interface SnapshotMessage extends BaseWorkerMessage {
+  type: "snapshot";
+  gitCommit?: string;
+}
+
+export interface SnapshotResultMessage extends BaseWorkerMessage {
+  type: "snapshot_result";
+  /** Uncompressed; null if the snapshot failed (see the worker log). */
+  snapshot: Uint8Array | null;
+}
+
+export interface AdminActionMessage extends BaseWorkerMessage {
+  type: "admin_action";
+  action: "grant_city" | "add_troops" | "set_troops" | "add_gold";
+  clientID: ClientID;
+  x?: number;
+  y?: number;
+  level?: number;
+  amount?: number;
+}
+
+export interface AdminResultMessage extends BaseWorkerMessage {
+  type: "admin_result";
+  ok: boolean;
+  message: string;
+}
 
 // Union types for type safety
 export type MainThreadMessage =
-  | HeartbeatMessage
   | InitMessage
   | TurnMessage
   | PlayerActionsMessage
+  | PlayerBuildablesMessage
   | PlayerProfileMessage
   | PlayerBorderTilesMessage
-  | AttackAveragePositionMessage
-  | TransportShipSpawnMessage;
+  | AttackClusteredPositionsMessage
+  | TransportShipSpawnMessage
+  | SnapshotMessage
+  | AdminActionMessage;
 
 // Message send from worker
 export type WorkerMessage =
   | InitializedMessage
   | GameUpdateMessage
+  | GameUpdateBatchMessage
+  | GameErrorMessage
   | PlayerActionsResultMessage
+  | PlayerActionsErrorMessage
+  | PlayerBuildablesResultMessage
   | PlayerProfileResultMessage
   | PlayerBorderTilesResultMessage
-  | AttackAveragePositionResultMessage
-  | TransportShipSpawnResultMessage;
+  | AttackClusteredPositionsResultMessage
+  | TransportShipSpawnResultMessage
+  | SnapshotResultMessage
+  | AdminResultMessage;

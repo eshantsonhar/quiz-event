@@ -1,615 +1,1156 @@
-import { LitElement, html } from "lit";
-import { customElement, query, state } from "lit/decorators.js";
-import randomMap from "../../resources/images/RandomMap.webp";
-import { translateText } from "../client/Utils";
-import { getServerConfigFromClient } from "../core/configuration/ConfigLoader";
+import { html, nothing } from "lit";
+import { customElement, property, state } from "lit/decorators.js";
+import { ClientEnv } from "src/client/ClientEnv";
+import {
+  calculateServerTimeOffset,
+  getSecondsUntilServerTimestamp,
+  renderDuration,
+  showToast,
+  translateText,
+} from "../client/Utils";
+import { GameEnv } from "../core/configuration/Config";
+import { EventBus } from "../core/EventBus";
+import { DoomsdayClockSpeed } from "../core/game/DoomsdayClock";
 import {
   Difficulty,
-  Duos,
-  GameEconomyMode,
   GameMapSize,
   GameMapType,
   GameMode,
-  Quads,
-  Trios,
   UnitType,
-  mapCategories,
 } from "../core/game/Game";
 import { UserSettings } from "../core/game/UserSettings";
 import {
   ClientInfo,
   GameConfig,
-  GameInfo,
+  isValidGameID,
+  LOBBY_QUEUE_CUTOFF_MS,
+  LobbyInfoEvent,
   TeamCountConfig,
-} from "../core/schemas";
-import { generateID } from "../core/Util";
+} from "../core/Schemas";
+import { createLobby, getUserMe, queueLobby, setLobbyListed } from "./Api";
 import "./components/baseComponents/Modal";
-import "./components/Difficulties";
-import "./components/Maps";
-import { CrazySDK } from "./CrazyGamesSDK";
+import { BaseModal } from "./components/BaseModal";
+import "./components/ConfirmDialog";
+import { CopyButton } from "./components/CopyButton";
+import "./components/GameConfigSettings";
+import "./components/InputCard";
+import "./components/InsufficientCurrencyDialog";
+import "./components/ListLobbyDialog";
+import { ListLobbyOptions } from "./components/ListLobbyDialog";
+import "./components/LobbyPlayerView";
+import "./components/PlutoniumIcon";
+import "./components/ToggleInputCard";
+import { inviteFriendsButton } from "./components/ui/InviteFriendsButton";
+import { modalHeader } from "./components/ui/ModalHeader";
+import { fetchCosmetics, InsufficientCurrency } from "./Cosmetics";
+import { crazyGamesSDK } from "./CrazyGamesSDK";
 import { JoinLobbyEvent } from "./Main";
-import { renderUnitTypeOptions } from "./utilities/RenderUnitTypeOptions";
+import { terrainMapFileLoader } from "./TerrainMapFileLoader";
+import {
+  getBotsForCompactMap,
+  getNationsForCompactMap,
+  getRandomMapType,
+  getUpdatedDisabledUnits,
+  parseBoundedFloatFromInput,
+  parseBoundedIntegerFromInput,
+  preventDisallowedKeys,
+  sliderToNationsConfig,
+  toOptionalNumber,
+} from "./utilities/GameConfigHelpers";
 
 @customElement("host-lobby-modal")
-export class HostLobbyModal extends LitElement {
-  @query("o-modal") private modalEl!: HTMLElement & {
-    open: () => void;
-    close: () => void;
-  };
+export class HostLobbyModal extends BaseModal {
   @state() private selectedMap: GameMapType = GameMapType.World;
-  @state() private selectedDifficulty: Difficulty = Difficulty.Medium;
-  @state() private disableNPCs = false;
+  @state() private selectedDifficulty: Difficulty = Difficulty.Easy;
+  @state() private nations: number = 0;
+  @state() private defaultNationCount: number = 0;
   @state() private gameMode: GameMode = GameMode.FFA;
   @state() private teamCount: TeamCountConfig = 2;
+
+  constructor() {
+    super();
+    this.id = "page-host-lobby";
+  }
   @state() private bots: number = 400;
+  @state() private spawnImmunity: boolean = false;
+  @state() private spawnImmunityDurationMinutes: number | undefined = undefined;
   @state() private infiniteGold: boolean = false;
   @state() private donateGold: boolean = false;
   @state() private infiniteTroops: boolean = false;
   @state() private donateTroops: boolean = false;
+  @state() private maxTimer: boolean = false;
+  @state() private maxTimerValue: number | undefined = undefined;
+  @state() private startDelayValue: number | undefined = 3;
   @state() private instantBuild: boolean = false;
+  @state() private randomSpawn: boolean = false;
   @state() private compactMap: boolean = false;
+  @state() private goldMultiplier: boolean = false;
+  @state() private goldMultiplierValue: number | undefined = undefined;
+  @state() private startingGold: boolean = false;
+  @state() private startingGoldValue: number | undefined = undefined;
+  @state() private customAlliances: boolean = false;
+  @state() private customAllianceMinutes: number | undefined = undefined;
+  @state() private doomsdayClock: boolean = false;
+  @state() private doomsdayClockSpeed: DoomsdayClockSpeed = "normal";
+  @state() private overtime: boolean = false;
+  @state() private overtimeStartMinutes: number | undefined = undefined;
+  @state() private anonymizeNames: boolean = false;
+  @state() private nameReveals: string[] = [];
+  @state() private whitelistEnabled: boolean = false;
+  @state() private allowedPublicIds: string = "";
+  @state() private waterNukes: boolean = false;
   @state() private lobbyId = "";
-  @state() private copySuccess = false;
+  @state() private lobbyUrlSuffix = "";
   @state() private clients: ClientInfo[] = [];
   @state() private useRandomMap: boolean = false;
   @state() private disabledUnits: UnitType[] = [];
+  @state() private hostCheatsEnabled: boolean = false;
+  @state() private hostCheatInfiniteGold: boolean = false;
+  @state() private hostCheatInfiniteTroops: boolean = false;
+  @state() private hostCheatGoldMultiplier: boolean = false;
+  @state() private hostCheatGoldMultiplierValue: number | undefined = undefined;
+  @state() private hostCheatStartingGold: boolean = false;
+  @state() private hostCheatStartingGoldValue: number | undefined = undefined;
   @state() private lobbyCreatorClientID: string = "";
-  @state() private lobbyIdVisible: boolean = true;
-  @state() private economyMode: GameEconomyMode = GameEconomyMode.Classic;
-  private playersInterval: NodeJS.Timeout | null = null;
-  // Add a new timer for debouncing bot changes
+  @state() private lobbyStartAt: number | null = null;
+  @state() private serverTimeOffset: number = 0;
+  // Whether this user may actually make the lobby public (the API's
+  // canCreatePublicLobbies entitlement, or anyone in dev). The toggle itself
+  // is always shown.
+  @state() private canListPublicly: boolean = false;
+  @state() private publiclyListed: boolean = false;
+  @state() private showSubscriptionRequired: boolean = false;
+  @state() private showListLobbyDialog: boolean = false;
+  // Server timestamp when the listed lobby auto-starts (from lobby info).
+  @state() private autoStartAt: number | null = null;
+  // The host paid to put the listed lobby in the public Special queue.
+  @state() private queued: boolean = false;
+  // Queue price from cosmetics.json; the Queue button hides without it.
+  @state() private queuePriceHard: number | null = null;
+  @state() private queueRequestInFlight: boolean = false;
+  @state() private showQueueConfirm: boolean = false;
+  @state() private insufficientInfo: InsufficientCurrency | null = null;
+  private hardBalance = 0;
+
+  @property({ attribute: false }) eventBus: EventBus | null = null;
+  // Timers for debouncing slider changes
   private botsUpdateTimer: number | null = null;
-  private userSettings: UserSettings = new UserSettings();
+  private nationsUpdateTimer: number | null = null;
+  private mapLoader = terrainMapFileLoader;
+  private userSettings = new UserSettings();
 
-  connectedCallback() {
-    super.connectedCallback();
-    window.addEventListener("keydown", this.handleKeyDown);
-  }
+  private leaveLobbyOnClose = true;
 
-  disconnectedCallback() {
-    window.removeEventListener("keydown", this.handleKeyDown);
-    super.disconnectedCallback();
-  }
+  // Guards against overlapping listing requests: rapid Public/Private clicks
+  // could otherwise be applied out of order by the server, leaving the UI
+  // showing the opposite of the real listed state.
+  private listingRequestInFlight = false;
 
-  private handleKeyDown = (e: KeyboardEvent) => {
-    if (e.code === "Escape") {
-      e.preventDefault();
-      this.close();
+  private readonly handleLobbyInfo = (event: LobbyInfoEvent) => {
+    const lobby = event.lobby;
+    if (!this.lobbyId || lobby.gameID !== this.lobbyId) {
+      return;
     }
+    if ("serverTime" in lobby && typeof lobby.serverTime === "number") {
+      this.serverTimeOffset = calculateServerTimeOffset(lobby.serverTime);
+    }
+    this.lobbyStartAt = lobby.startsAt ?? null;
+    this.lobbyCreatorClientID = lobby.lobbyCreatorClientID ?? "";
+    if (lobby.clients) {
+      this.clients = lobby.clients;
+    }
+    // The server can delist on its own (duplicate creator / cap overflow
+    // resolved by the master); follow its state unless our own toggle
+    // request is mid-flight.
+    if (!this.listingRequestInFlight && lobby.listed !== undefined) {
+      this.publiclyListed = lobby.listed;
+    }
+    this.autoStartAt = lobby.autoStartAt ?? null;
+    this.queued = lobby.queued ?? false;
   };
 
-  render() {
+  private getRandomString(): string {
+    const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+    return Array.from(
+      { length: 5 },
+      () => chars[Math.floor(Math.random() * chars.length)],
+    ).join("");
+  }
+
+  private async buildLobbyUrl(): Promise<string> {
+    if (crazyGamesSDK.isOnCrazyGames()) {
+      const link = crazyGamesSDK.createInviteLink(this.lobbyId);
+      if (link !== null) {
+        return link;
+      }
+    }
+    // window.location.origin is deliberate here, NOT ClientEnv.shareOrigin():
+    // this URL only ever reaches history.replaceState (updateLobbyHistory), and
+    // replaceState to a different origin throws a SecurityError. The link the
+    // host actually shares is built separately by copy-button, which does use
+    // shareOrigin.
+    return `${window.location.origin}${ClientEnv.gamePath(this.lobbyId)}?lobby&s=${encodeURIComponent(this.lobbyUrlSuffix)}`;
+  }
+
+  private async constructUrl(): Promise<string> {
+    this.lobbyUrlSuffix = this.getRandomString();
+    return await this.buildLobbyUrl();
+  }
+
+  private updateHistory(url: string): void {
+    if (crazyGamesSDK.isOnCrazyGames()) {
+      return;
+    }
+    history.replaceState(null, "", url);
+  }
+
+  private updateLobbyHistory(lobbyUrl: string): void {
+    if (crazyGamesSDK.isOnCrazyGames()) {
+      return;
+    }
+    const lobbyIdHidden = !this.userSettings.lobbyIdVisibility();
+    history.replaceState(null, "", lobbyIdHidden ? "/streamer-mode" : lobbyUrl);
+  }
+
+  private startLobbyUpdates() {
+    this.stopLobbyUpdates();
+    if (!this.eventBus) {
+      console.warn(
+        "HostLobbyModal: eventBus not set, cannot subscribe to lobby updates",
+      );
+      return;
+    }
+    this.eventBus.on(LobbyInfoEvent, this.handleLobbyInfo);
+  }
+
+  private stopLobbyUpdates() {
+    this.eventBus?.off(LobbyInfoEvent, this.handleLobbyInfo);
+  }
+
+  protected renderHeaderSlot() {
+    return modalHeader({
+      titleContent: html`
+        <span
+          class="text-white text-xl lg:text-2xl font-bold uppercase tracking-widest break-words hyphens-auto"
+        >
+          ${translateText("host_modal.title")}
+        </span>
+        ${this.renderVisibilityToggle()}
+      `,
+      onBack: () => {
+        this.leaveLobbyOnClose = true;
+        this.close();
+      },
+      ariaLabel: translateText("common.back"),
+      // Both answer "get my friends into this lobby", so they sit together —
+      // the host is the player holding the code and deciding who joins, and
+      // was the one surface the invite button originally missed. Paired behind
+      // a wrapper only when the invite is present, so a browser renders exactly
+      // the markup it did before.
+      rightContent: (() => {
+        const copy = html`<copy-button
+          .lobbyId=${this.lobbyId}
+          .lobbySuffix=${this.lobbyUrlSuffix}
+          include-lobby-query
+        ></copy-button>`;
+        // Not until there is a lobby to invite anyone into. createLobby()
+        // assigns lobbyId asynchronously and the modal renders before it
+        // lands, so without this the button is live during that window with
+        // no shadow lobby behind it — the invite would silently no-op. The
+        // join modal gets this free from its own !currentLobbyId early return.
+        const invite = this.lobbyId ? inviteFriendsButton() : undefined;
+        return invite
+          ? html`<div class="flex items-center gap-2">${copy}${invite}</div>`
+          : copy;
+      })(),
+    });
+  }
+
+  // Private/Public segmented toggle in the header. Shown to everyone;
+  // non-subscribers get a subscription-required dialog instead of a listing
+  // request (the server re-checks the subscription regardless). Listing is
+  // one-way (the server rejects unlisting), so the Private segment goes away
+  // once the lobby is listed.
+  private renderVisibilityToggle() {
+    const segment = (labelKey: string, isPublic: boolean) => html`
+      <button
+        class="px-3 py-1 text-[10px] font-bold uppercase tracking-widest rounded-full transition-all ${this
+          .publiclyListed === isPublic
+          ? "bg-malibu-blue text-white"
+          : "text-white/50 hover:text-white"}"
+        @click=${() => this.handleVisibilitySelect(isPublic)}
+      >
+        ${translateText(labelKey)}
+      </button>
+    `;
     return html`
-      <o-modal title=${translateText("host_modal.title")}>
-        <div class="lobby-id-box">
-          <button class="lobby-id-button">
-            <!-- Visibility toggle icon on the left -->
-            ${
-              this.lobbyIdVisible
-                ? html`<svg
-                    class="visibility-icon"
-                    @click=${() => {
-                      this.lobbyIdVisible = !this.lobbyIdVisible;
-                      this.requestUpdate();
-                    }}
-                    style="margin-right: 8px; cursor: pointer;"
-                    stroke="currentColor"
-                    fill="currentColor"
-                    stroke-width="0"
-                    viewBox="0 0 512 512"
-                    height="18px"
-                    width="18px"
-                    xmlns="http://www.w3.org/2000/svg"
-                  >
-                    <path
-                      d="M256 105c-101.8 0-188.4 62.7-224 151 35.6 88.3 122.2 151 224 151s188.4-62.7 224-151c-35.6-88.3-122.2-151-224-151zm0 251.7c-56 0-101.7-45.7-101.7-101.7S200 153.3 256 153.3 357.7 199 357.7 255 312 356.7 256 356.7zm0-161.1c-33 0-59.4 26.4-59.4 59.4s26.4 59.4 59.4 59.4 59.4-26.4 59.4-59.4-26.4-59.4-59.4-59.4z"
-                    ></path>
-                  </svg>`
-                : html`<svg
-                    class="visibility-icon"
-                    @click=${() => {
-                      this.lobbyIdVisible = !this.lobbyIdVisible;
-                      this.requestUpdate();
-                    }}
-                    style="margin-right: 8px; cursor: pointer;"
-                    stroke="currentColor"
-                    fill="currentColor"
-                    stroke-width="0"
-                    viewBox="0 0 512 512"
-                    height="18px"
-                    width="18px"
-                    xmlns="http://www.w3.org/2000/svg"
-                  >
-                    <path
-                      d="M448 256s-64-128-192-128S64 256 64 256c32 64 96 128 192 128s160-64 192-128z"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="32"
-                    ></path>
-                    <path
-                      d="M144 256l224 0"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="32"
-                      stroke-linecap="round"
-                    ></path>
-                  </svg>`
-            }
-            <!-- Lobby ID (conditionally shown) -->
-            <span class="lobby-id" @click=${this.copyToClipboard} style="cursor: pointer;">
-              ${this.lobbyIdVisible ? this.lobbyId : "••••••••"}
-            </span>
-
-            <!-- Copy icon/success indicator -->
-            <div @click=${this.copyToClipboard} style="margin-left: 8px; cursor: pointer;">
-              ${
-                this.copySuccess
-                  ? html`<span class="copy-success-icon">✓</span>`
-                  : html`
-                      <svg
-                        class="clipboard-icon"
-                        stroke="currentColor"
-                        fill="currentColor"
-                        stroke-width="0"
-                        viewBox="0 0 512 512"
-                        height="18px"
-                        width="18px"
-                        xmlns="http://www.w3.org/2000/svg"
-                      >
-                        <path
-                          d="M296 48H176.5C154.4 48 136 65.4 136 87.5V96h-7.5C106.4 96 88 113.4 88 135.5v288c0 22.1 18.4 40.5 40.5 40.5h208c22.1 0 39.5-18.4 39.5-40.5V416h8.5c22.1 0 39.5-18.4 39.5-40.5V176L296 48zm0 44.6l83.4 83.4H296V92.6zm48 330.9c0 4.7-3.4 8.5-7.5 8.5h-208c-4.4 0-8.5-4.1-8.5-8.5v-288c0-4.1 3.8-7.5 8.5-7.5h7.5v255.5c0 22.1 10.4 32.5 32.5 32.5H344v7.5zm48-48c0 4.7-3.4 8.5-7.5 8.5h-208c-4.4 0-8.5-4.1-8.5-8.5v-288c0-4.1 3.8-7.5 8.5-7.5H264v128h128v167.5z"
-                        ></path>
-                      </svg>
-                    `
-              }
-            </div>
-          </button>
-        </div>
-        <div class="options-layout">
-          <!-- Map Selection -->
-          <div class="options-section">
-            <div class="option-title">${translateText("map.map")}</div>
-            <div class="option-cards flex-col">
-              <!-- Use the imported mapCategories -->
-              ${Object.entries(mapCategories).map(
-                ([categoryKey, maps]) => html`
-                  <div class="w-full mb-4">
-                    <h3
-                      class="text-lg font-semibold mb-2 text-center text-gray-300"
-                    >
-                      ${translateText(`map_categories.${categoryKey}`)}
-                    </h3>
-                    <div class="flex flex-row flex-wrap justify-center gap-4">
-                      ${maps.map((mapValue) => {
-                        const mapKey = Object.keys(GameMapType).find(
-                          (key) =>
-                            GameMapType[key as keyof typeof GameMapType] ===
-                            mapValue,
-                        );
-                        return html`
-                          <div
-                            @click=${() => this.handleMapSelection(mapValue)}
-                          >
-                            <map-display
-                              .mapKey=${mapKey}
-                              .selected=${!this.useRandomMap &&
-                              this.selectedMap === mapValue}
-                              .translation=${translateText(
-                                `map.${mapKey?.toLowerCase()}`,
-                              )}
-                            ></map-display>
-                          </div>
-                        `;
-                      })}
-                    </div>
-                  </div>
-                `,
-              )}
-              <div
-                class="option-card random-map ${
-                  this.useRandomMap ? "selected" : ""
-                }"
-                @click=${this.handleRandomMapToggle}
-              >
-                <div class="option-image">
-                  <img
-                    src=${randomMap}
-                    alt="Random Map"
-                    style="width:100%; aspect-ratio: 4/2; object-fit:cover; border-radius:8px;"
-                  />
-                </div>
-                <div class="option-card-title">
-                  ${translateText("map.random")}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Difficulty Selection -->
-          <div class="options-section">
-            <div class="option-title">${translateText("difficulty.difficulty")}</div>
-            <div class="option-cards">
-              ${Object.entries(Difficulty)
-                .filter(([key]) => isNaN(Number(key)))
-                .map(
-                  ([key, value]) => html`
-                    <div
-                      class="option-card ${this.selectedDifficulty === value
-                        ? "selected"
-                        : ""}"
-                      @click=${() => this.handleDifficultySelection(value)}
-                    >
-                      <difficulty-display
-                        .difficultyKey=${key}
-                      ></difficulty-display>
-                      <p class="option-card-title">
-                        ${translateText(`difficulty.${key}`)}
-                      </p>
-                    </div>
-                  `,
-                )}
-            </div>
-          </div>
-
-          <!-- Game Mode Selection -->
-          <div class="options-section">
-            <div class="option-title">${translateText("host_modal.mode")}</div>
-            <div class="option-cards">
-              <div
-                class="option-card ${this.gameMode === GameMode.FFA ? "selected" : ""}"
-                @click=${() => this.handleGameModeSelection(GameMode.FFA)}
-              >
-                <div class="option-card-title">
-                  ${translateText("game_mode.ffa")}
-                </div>
-              </div>
-              <div
-                class="option-card ${this.gameMode === GameMode.Team ? "selected" : ""}"
-                @click=${() => this.handleGameModeSelection(GameMode.Team)}
-              >
-                <div class="option-card-title">
-                  ${translateText("game_mode.teams")}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Economy Mode Selection -->
-          <div class="options-section">
-            <div class="option-title">${translateText("host_modal.economy_mode")}</div>
-            <div class="option-cards">
-              <div
-                class="option-card ${this.economyMode === GameEconomyMode.Classic ? "selected" : ""}"
-                @click=${() => this.handleEconomyModeSelection(GameEconomyMode.Classic)}
-              >
-                <div class="option-card-title">
-                  ${translateText("economy_mode.classic")}
-                </div>
-              </div>
-              <div
-                class="option-card ${this.economyMode === GameEconomyMode.Fast ? "selected" : ""}"
-                @click=${() => this.handleEconomyModeSelection(GameEconomyMode.Fast)}
-              >
-                <div class="option-card-title">
-                  ${translateText("economy_mode.fast")}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          ${
-            this.gameMode === GameMode.FFA
-              ? ""
-              : html`
-                  <!-- Team Count Selection -->
-                  <div class="options-section">
-                    <div class="option-title">
-                      ${translateText("host_modal.team_count")}
-                    </div>
-                    <div class="option-cards">
-                      ${[2, 3, 4, 5, 6, 7, Quads, Trios, Duos].map(
-                        (o) => html`
-                          <div
-                            class="option-card ${this.teamCount === o
-                              ? "selected"
-                              : ""}"
-                            @click=${() => this.handleTeamCountSelection(o)}
-                          >
-                            <div class="option-card-title">
-                              ${typeof o === "string"
-                                ? translateText(`public_lobby.teams_${o}`)
-                                : translateText("public_lobby.teams", {
-                                    num: o,
-                                  })}
-                            </div>
-                          </div>
-                        `,
-                      )}
-                    </div>
-                  </div>
-                `
-          }
-
-          <!-- Game Options -->
-          <div class="options-section">
-            <div class="option-title">
-              ${translateText("host_modal.options_title")}
-            </div>
-            <div class="option-cards">
-              <label for="bots-count" class="option-card">
-                <input
-                  type="range"
-                  id="bots-count"
-                  min="0"
-                  max="400"
-                  step="1"
-                  @input=${this.handleBotsChange}
-                  @change=${this.handleBotsChange}
-                  .value="${String(this.bots)}"
-                />
-                <div class="option-card-title">
-                  <span>${translateText("host_modal.bots")}</span>${
-                    this.bots === 0
-                      ? translateText("host_modal.bots_disabled")
-                      : this.bots
-                  }
-                </div>
-              </label>
-
-                <label
-                  for="disable-npcs"
-                  class="option-card ${this.disableNPCs ? "selected" : ""}"
-                >
-                  <div class="checkbox-icon"></div>
-                  <input
-                    type="checkbox"
-                    id="disable-npcs"
-                    @change=${this.handleDisableNPCsChange}
-                    .checked=${this.disableNPCs}
-                  />
-                  <div class="option-card-title">
-                    ${translateText("host_modal.disable_nations")}
-                  </div>
-                </label>
-
-                <label
-                  for="instant-build"
-                  class="option-card ${this.instantBuild ? "selected" : ""}"
-                >
-                  <div class="checkbox-icon"></div>
-                  <input
-                    type="checkbox"
-                    id="instant-build"
-                    @change=${this.handleInstantBuildChange}
-                    .checked=${this.instantBuild}
-                  />
-                  <div class="option-card-title">
-                    ${translateText("host_modal.instant_build")}
-                  </div>
-                </label>
-
-                <label
-                  for="donate-gold"
-                  class="option-card ${this.donateGold ? "selected" : ""}"
-                >
-                  <div class="checkbox-icon"></div>
-                  <input
-                    type="checkbox"
-                    id="donate-gold"
-                    @change=${this.handleDonateGoldChange}
-                    .checked=${this.donateGold}
-                  />
-                  <div class="option-card-title">
-                    ${translateText("host_modal.donate_gold")}
-                  </div>
-                </label>
-
-                <label
-                  for="donate-troops"
-                  class="option-card ${this.donateTroops ? "selected" : ""}"
-                >
-                  <div class="checkbox-icon"></div>
-                  <input
-                    type="checkbox"
-                    id="donate-troops"
-                    @change=${this.handleDonateTroopsChange}
-                    .checked=${this.donateTroops}
-                  />
-                  <div class="option-card-title">
-                    ${translateText("host_modal.donate_troops")}
-                  </div>
-                </label>
-
-                <label
-                  for="infinite-gold"
-                  class="option-card ${this.infiniteGold ? "selected" : ""}"
-                >
-                  <div class="checkbox-icon"></div>
-                  <input
-                    type="checkbox"
-                    id="infinite-gold"
-                    @change=${this.handleInfiniteGoldChange}
-                    .checked=${this.infiniteGold}
-                  />
-                  <div class="option-card-title">
-                    ${translateText("host_modal.infinite_gold")}
-                  </div>
-                </label>
-
-                <label
-                  for="infinite-troops"
-                  class="option-card ${this.infiniteTroops ? "selected" : ""}"
-                >
-                  <div class="checkbox-icon"></div>
-                  <input
-                    type="checkbox"
-                    id="infinite-troops"
-                    @change=${this.handleInfiniteTroopsChange}
-                    .checked=${this.infiniteTroops}
-                  />
-                  <div class="option-card-title">
-                    ${translateText("host_modal.infinite_troops")}
-                  </div>
-                </label>
-                <label
-                for="host-modal-compact-map"
-                class="option-card ${this.compactMap ? "selected" : ""}"
-              >
-                <div class="checkbox-icon"></div>
-                <input
-                  type="checkbox"
-                  id="host-modal-compact-map"
-                  @change=${this.handleCompactMapChange}
-                  .checked=${this.compactMap}
-                />
-                <div class="option-card-title">
-                  ${translateText("host_modal.compact_map")}
-                </div>
-              </label>
-
-                <hr style="width: 100%; border-top: 1px solid #444; margin: 16px 0;" />
-
-                <!-- Individual disables for structures/weapons -->
-                <div
-                  style="margin: 8px 0 12px 0; font-weight: bold; color: #ccc; text-align: center;"
-                >
-                  ${translateText("host_modal.enables_title")}
-                </div>
-                <div
-                  style="display: flex; flex-wrap: wrap; justify-content: center; gap: 12px;"
-                >
-                   ${renderUnitTypeOptions({
-                     disabledUnits: this.disabledUnits,
-                     toggleUnit: this.toggleUnit.bind(this),
-                   })}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-        <!-- Lobby Selection -->
-        <div class="options-section">
-          <div class="option-title">
-            ${this.clients.length}
-            ${
-              this.clients.length === 1
-                ? translateText("host_modal.player")
-                : translateText("host_modal.players")
-            }
-          </div>
-
-          <div class="players-list">
-            ${this.clients.map(
-              (client) => html`
-                <span class="player-tag">
-                  ${client.username}
-                  ${client.clientID === this.lobbyCreatorClientID
-                    ? html`<span class="host-badge"
-                        >(${translateText("host_modal.host_badge")})</span
-                      >`
-                    : html`
-                        <button
-                          class="remove-player-btn"
-                          @click=${() => this.kickPlayer(client.clientID)}
-                          title="Remove ${client.username}"
-                        >
-                          ×
-                        </button>
-                      `}
-                </span>
-              `,
-            )}
-        </div>
-
-        <div class="start-game-button-container">
-          <button
-            @click=${this.startGame}
-            ?disabled=${this.clients.length < 2}
-            class="start-game-button"
-          >
-            ${
-              this.clients.length === 1
-                ? translateText("host_modal.waiting")
-                : translateText("host_modal.start")
-            }
-          </button>
-        </div>
-
+      <div
+        class="flex items-center rounded-full border border-white/10 bg-white/5 p-0.5 shrink-0"
+      >
+        ${this.publiclyListed
+          ? nothing
+          : segment("host_modal.visibility_private", false)}
+        ${segment("host_modal.visibility_public", true)}
       </div>
-    </o-modal>
+      ${this.renderAutoStartTimer()} ${this.renderQueueButton()}
     `;
   }
 
-  createRenderRoot() {
-    return this;
+  // Listed lobbies only: pay plutonium to put the lobby in the public
+  // Special queue, right behind the lobby that's counting down.
+  private renderQueueButton() {
+    if (!this.publiclyListed) return nothing;
+    if (this.queued) {
+      return html`<span
+        class="px-3 py-1 text-[10px] font-bold uppercase tracking-widest rounded-full bg-green-500/15 text-green-400 border border-green-500/30 shrink-0"
+        >${translateText("host_modal.queued")}</span
+      >`;
+    }
+    // Gone once the lobby is starting or about to auto-start, so the host
+    // can't pay for a spot it starts before reaching (the server refuses
+    // too).
+    if (
+      this.queuePriceHard === null ||
+      this.lobbyStartAt !== null ||
+      (this.autoStartAt !== null &&
+        getSecondsUntilServerTimestamp(
+          this.autoStartAt,
+          this.serverTimeOffset,
+        ) *
+          1000 <
+          LOBBY_QUEUE_CUTOFF_MS)
+    ) {
+      return nothing;
+    }
+    return html`<button
+      class="flex items-center gap-1.5 px-3 py-1 text-[10px] font-bold uppercase tracking-widest rounded-full bg-green-500/15 text-green-400 border border-green-500/30 hover:bg-green-500/25 transition-all shrink-0 disabled:opacity-50"
+      title=${translateText("host_modal.queue_tooltip")}
+      ?disabled=${this.queueRequestInFlight}
+      @click=${() => (this.showQueueConfirm = true)}
+    >
+      ${translateText("host_modal.queue")}
+      <plutonium-icon .size=${12}></plutonium-icon>
+      <span class="tabular-nums">${this.queuePriceHard}</span>
+    </button>`;
   }
 
-  public open() {
-    this.lobbyCreatorClientID = generateID();
-    this.lobbyIdVisible = this.userSettings.get(
-      "settings.lobbyIdVisibility",
-      true,
-    );
+  private async handleQueue() {
+    const price = this.queuePriceHard;
+    if (this.queueRequestInFlight || price === null || !this.lobbyId) return;
+    this.queueRequestInFlight = true;
+    const result = await queueLobby(this.lobbyId);
+    this.queueRequestInFlight = false;
+    if (result.ok) {
+      this.queued = true;
+      return;
+    }
+    if (result.error === "insufficient_balance") {
+      this.insufficientInfo = {
+        currency: translateText("cosmetics.hard"),
+        shortfall: Math.max(1, price - this.hardBalance),
+        item: translateText("host_modal.queue_item"),
+        canTopUp: true,
+      };
+      return;
+    }
+    showToast(translateText("host_modal.queue_failed"), "red", 3000);
+  }
 
-    createLobby(this.lobbyCreatorClientID)
-      .then((lobby) => {
+  // Countdown until the listed lobby starts automatically (hosts can't sit
+  // on a public listing). Hidden once the real start countdown is running —
+  // the Start button shows that one.
+  private renderAutoStartTimer() {
+    if (
+      !this.publiclyListed ||
+      this.autoStartAt === null ||
+      this.lobbyStartAt !== null
+    ) {
+      return nothing;
+    }
+    const seconds = getSecondsUntilServerTimestamp(
+      this.autoStartAt,
+      this.serverTimeOffset,
+    );
+    return html`<span
+      class="text-amber-300 text-xs font-bold tabular-nums shrink-0"
+      title=${translateText("host_modal.auto_start_timer")}
+      >${renderDuration(seconds)}</span
+    >`;
+  }
+
+  private handleVisibilitySelect(isPublic: boolean) {
+    if (
+      this.listingRequestInFlight ||
+      isPublic === this.publiclyListed ||
+      !this.lobbyId
+    ) {
+      return;
+    }
+    if (isPublic && !this.canListPublicly) {
+      this.showSubscriptionRequired = true;
+      return;
+    }
+    if (isPublic) {
+      // Listing needs the host's start time and player cap first.
+      this.showListLobbyDialog = true;
+      return;
+    }
+    void this.handlePublicListingToggle(isPublic);
+  }
+
+  protected renderBody() {
+    const secondsRemaining =
+      this.lobbyStartAt !== null
+        ? getSecondsUntilServerTimestamp(
+            this.lobbyStartAt,
+            this.serverTimeOffset,
+          )
+        : null;
+    const statusLabel =
+      secondsRemaining === null
+        ? this.queued
+          ? translateText("host_modal.queued_waiting")
+          : this.clients.length === 1
+            ? translateText("host_modal.waiting")
+            : translateText("game_settings.start")
+        : // A queued lobby's countdown belongs to the public queue; the host
+          // can't cancel it.
+          translateText(
+            this.queued ? "public_lobby.starting_in" : "host_modal.starting_in",
+            { time: renderDuration(secondsRemaining) },
+          );
+
+    const inputCards = [
+      html`<toggle-input-card
+        .labelKey=${"game_settings.max_timer"}
+        .checked=${this.maxTimer}
+        .inputMin=${1}
+        .inputMax=${120}
+        .inputValue=${this.maxTimerValue}
+        .inputAriaLabel=${translateText("game_settings.max_timer")}
+        .inputPlaceholder=${translateText("game_settings.mins_placeholder")}
+        .defaultInputValue=${30}
+        .minValidOnEnable=${1}
+        .onToggle=${this.handleMaxTimerToggle}
+        .onInput=${this.handleMaxTimerValueChanges}
+        .onKeyDown=${this.handleMaxTimerValueKeyDown}
+      ></toggle-input-card>`,
+      html`<input-card
+        .labelKey=${"host_modal.start_delay"}
+        .inputId=${"start-delay-value"}
+        .inputMin=${0}
+        .inputMax=${600}
+        .inputStep=${"1"}
+        .inputValue=${this.startDelayValue}
+        .inputAriaLabel=${translateText("host_modal.start_delay")}
+        .inputPlaceholder=${"3"}
+        .defaultInputValue=${3}
+        .onChange=${this.handleStartDelayValueChanges}
+        .onKeyDown=${this.handleStartDelayValueKeyDown}
+      ></input-card>`,
+      html`<toggle-input-card
+        .labelKey=${"host_modal.player_immunity_duration"}
+        .checked=${this.spawnImmunity}
+        .inputMin=${0}
+        .inputMax=${120}
+        .inputStep=${1}
+        .inputValue=${this.spawnImmunityDurationMinutes}
+        .inputAriaLabel=${translateText("host_modal.player_immunity_duration")}
+        .inputPlaceholder=${translateText("game_settings.mins_placeholder")}
+        .defaultInputValue=${5}
+        .minValidOnEnable=${0}
+        .onToggle=${this.handleSpawnImmunityToggle}
+        .onInput=${this.handleSpawnImmunityDurationInput}
+        .onKeyDown=${this.handleSpawnImmunityDurationKeyDown}
+      ></toggle-input-card>`,
+      html`<toggle-input-card
+        .labelKey=${"game_settings.custom_alliances"}
+        .checked=${this.customAlliances}
+        .inputMin=${0}
+        .inputMax=${15}
+        .inputStep=${1}
+        .inputValue=${this.customAllianceMinutes}
+        .inputAriaLabel=${translateText("game_settings.custom_alliances")}
+        .inputPlaceholder=${translateText("game_settings.mins_placeholder")}
+        .defaultInputValue=${0}
+        .minValidOnEnable=${0}
+        .zeroLabel=${`(${translateText("public_game_modifier.disable_alliances")})`}
+        .onToggle=${this.handleCustomAlliancesToggle}
+        .onInput=${this.handleCustomAllianceMinutesInput}
+        .onKeyDown=${this.handleCustomAllianceMinutesKeyDown}
+      ></toggle-input-card>`,
+      html`<toggle-input-card
+        .labelKey=${"game_settings.overtime"}
+        .checked=${this.overtime}
+        .inputMin=${1}
+        .inputMax=${120}
+        .inputStep=${1}
+        .inputValue=${this.overtimeStartMinutes}
+        .inputAriaLabel=${translateText("game_settings.overtime")}
+        .inputPlaceholder=${translateText("game_settings.mins_placeholder")}
+        .defaultInputValue=${30}
+        .minValidOnEnable=${1}
+        .onToggle=${this.handleOvertimeToggle}
+        .onInput=${this.handleOvertimeMinutesInput}
+        .onKeyDown=${this.handleOvertimeMinutesKeyDown}
+      ></toggle-input-card>`,
+      html`<toggle-input-card
+        .labelKey=${"game_settings.gold_multiplier"}
+        .checked=${this.goldMultiplier}
+        .inputId=${"gold-multiplier-value"}
+        .inputMin=${0.1}
+        .inputMax=${1000}
+        .inputStep=${"any"}
+        .inputValue=${this.goldMultiplierValue}
+        .inputAriaLabel=${translateText("game_settings.gold_multiplier")}
+        .inputPlaceholder=${"2.0x"}
+        .defaultInputValue=${2}
+        .minValidOnEnable=${0.1}
+        .onToggle=${this.handleGoldMultiplierToggle}
+        .onChange=${this.handleGoldMultiplierValueChanges}
+        .onKeyDown=${this.handleGoldMultiplierValueKeyDown}
+      ></toggle-input-card>`,
+      html`<toggle-input-card
+        .labelKey=${"game_settings.starting_gold"}
+        .checked=${this.startingGold}
+        .inputId=${"starting-gold-value"}
+        .inputMin=${0.1}
+        .inputMax=${1000}
+        .inputStep=${"any"}
+        .inputValue=${this.startingGoldValue}
+        .inputAriaLabel=${translateText("game_settings.starting_gold")}
+        .inputPlaceholder=${"5"}
+        .defaultInputValue=${5}
+        .minValidOnEnable=${0.1}
+        .onToggle=${this.handleStartingGoldToggle}
+        .onChange=${this.handleStartingGoldValueChanges}
+        .onKeyDown=${this.handleStartingGoldValueKeyDown}
+      ></toggle-input-card>`,
+      // A join whitelist and public listing are mutually exclusive (the
+      // server rejects both combinations), so the control disappears while
+      // the lobby is listed.
+      ...(this.publiclyListed
+        ? []
+        : [
+            html`<toggle-input-card
+              .labelKey=${"host_modal.player_whitelist"}
+              .checked=${this.whitelistEnabled}
+              .inputType=${"text"}
+              .inputId=${"allowed-public-ids"}
+              .inputValue=${this.allowedPublicIds}
+              .inputAriaLabel=${translateText("host_modal.player_whitelist")}
+              .inputPlaceholder=${translateText(
+                "host_modal.player_whitelist_placeholder",
+              )}
+              .onToggle=${this.handleWhitelistToggle}
+              .onChange=${this.handleAllowedPublicIdsChange}
+            ></toggle-input-card>`,
+          ]),
+    ];
+
+    const hostCheatInputCards = [
+      html`<toggle-input-card
+        .labelKey=${"game_settings.gold_multiplier"}
+        .checked=${this.hostCheatGoldMultiplier}
+        .inputId=${"host-cheat-gold-multiplier-value"}
+        .inputMin=${0.1}
+        .inputMax=${1000}
+        .inputStep=${"any"}
+        .inputValue=${this.hostCheatGoldMultiplierValue}
+        .inputAriaLabel=${translateText("game_settings.gold_multiplier")}
+        .inputPlaceholder=${"2.0x"}
+        .defaultInputValue=${2}
+        .minValidOnEnable=${0.1}
+        .onToggle=${this.handleHostCheatGoldMultiplierToggle}
+        .onChange=${this.handleHostCheatGoldMultiplierValueChanges}
+        .onKeyDown=${this.handleHostCheatGoldMultiplierValueKeyDown}
+      ></toggle-input-card>`,
+      html`<toggle-input-card
+        .labelKey=${"game_settings.starting_gold"}
+        .checked=${this.hostCheatStartingGold}
+        .inputId=${"host-cheat-starting-gold-value"}
+        .inputMin=${0.1}
+        .inputMax=${1000}
+        .inputStep=${"any"}
+        .inputValue=${this.hostCheatStartingGoldValue}
+        .inputAriaLabel=${translateText("game_settings.starting_gold")}
+        .inputPlaceholder=${"5"}
+        .defaultInputValue=${5}
+        .minValidOnEnable=${0.1}
+        .onToggle=${this.handleHostCheatStartingGoldToggle}
+        .onChange=${this.handleHostCheatStartingGoldValueChanges}
+        .onKeyDown=${this.handleHostCheatStartingGoldValueKeyDown}
+      ></toggle-input-card>`,
+    ];
+
+    return html`
+      <div class="flex flex-col h-full">
+        <div
+          class="flex-1 min-h-0 overflow-y-auto custom-scrollbar p-6 mr-1 mx-auto w-full max-w-5xl"
+        >
+          ${this.publiclyListed
+            ? html`<div
+                class="mb-6 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm font-medium text-amber-300"
+              >
+                ${translateText("host_modal.settings_locked_listed")}
+              </div>`
+            : nothing}
+          <!-- Players joined a listed lobby for its advertised settings, so
+               they are frozen (the server rejects changes too). -->
+          <game-config-settings
+            class="block ${this.publiclyListed ? "opacity-60" : ""}"
+            ?inert=${this.publiclyListed}
+            .sectionGapClass=${"space-y-10"}
+            .settings=${{
+              map: {
+                selected: this.selectedMap,
+                useRandom: this.useRandomMap,
+                randomMapDivider: true,
+              },
+              difficulty: {
+                selected: this.selectedDifficulty,
+                disabled: this.nations === 0,
+              },
+              gameMode: {
+                selected: this.gameMode,
+              },
+              teamCount: {
+                selected: this.teamCount,
+              },
+              options: {
+                titleKey: "game_settings.options",
+                bots: {
+                  value: this.bots,
+                  labelKey: "game_settings.bots",
+                  disabledKey: "common.disabled",
+                },
+                nations: {
+                  value: this.nations,
+                  defaultValue: this.defaultNationCount,
+                  labelKey: "game_settings.nations",
+                  disabledKey: "common.disabled",
+                },
+                toggles: [
+                  {
+                    labelKey: "game_settings.instant_build",
+                    checked: this.instantBuild,
+                  },
+                  {
+                    labelKey: "game_settings.random_spawn",
+                    checked: this.randomSpawn,
+                  },
+                  {
+                    labelKey: "host_modal.donate_gold",
+                    checked: this.donateGold,
+                  },
+                  {
+                    labelKey: "host_modal.donate_troops",
+                    checked: this.donateTroops,
+                  },
+                  {
+                    labelKey: "game_settings.infinite_gold",
+                    checked: this.infiniteGold,
+                  },
+                  {
+                    labelKey: "game_settings.infinite_troops",
+                    checked: this.infiniteTroops,
+                  },
+                  {
+                    labelKey: "game_settings.compact_map",
+                    checked: this.compactMap,
+                  },
+                  {
+                    labelKey: "host_modal.anonymous_players",
+                    checked: this.anonymizeNames,
+                  },
+                  {
+                    labelKey: "game_settings.water_nukes",
+                    checked: this.waterNukes,
+                  },
+                  {
+                    labelKey: "game_settings.doomsday_clock",
+                    checked: this.doomsdayClock,
+                    doomsdayClockSpeed: this.doomsdayClockSpeed,
+                  },
+                  // Host cheats and public listing are mutually exclusive
+                  // (the server rejects both combinations), so the controls
+                  // disappear while the lobby is listed.
+                  ...(this.publiclyListed
+                    ? []
+                    : [
+                        {
+                          labelKey: "host_modal.host_cheats",
+                          checked: this.hostCheatsEnabled,
+                        },
+                      ]),
+                ],
+                inputCards,
+              },
+              hostCheats: {
+                titleKey: "host_modal.host_cheats",
+                visible: this.hostCheatsEnabled && !this.publiclyListed,
+                toggles: [
+                  {
+                    labelKey: "game_settings.infinite_gold",
+                    checked: this.hostCheatInfiniteGold,
+                  },
+                  {
+                    labelKey: "game_settings.infinite_troops",
+                    checked: this.hostCheatInfiniteTroops,
+                  },
+                ],
+                inputCards: hostCheatInputCards,
+              },
+              unitTypes: {
+                titleKey: "game_settings.disable_units",
+                disabledUnits: this.disabledUnits,
+              },
+            }}
+            @map-selected=${this.handleConfigMapSelected}
+            @random-map-selected=${this.handleConfigRandomMapSelected}
+            @difficulty-selected=${this.handleConfigDifficultySelected}
+            @doomsday-clock-speed-selected=${this
+              .handleConfigDoomsdayClockSpeedSelected}
+            @game-mode-selected=${this.handleConfigGameModeSelected}
+            @team-count-selected=${this.handleConfigTeamCountSelected}
+            @bots-changed=${this.handleBotsChange}
+            @nations-changed=${this.handleNationsChange}
+            @option-toggle-changed=${this.handleConfigOptionToggleChanged}
+            @host-cheat-toggle-changed=${this
+              .handleConfigHostCheatToggleChanged}
+            @unit-toggle-changed=${this.handleConfigUnitToggleChanged}
+          ></game-config-settings>
+
+          <lobby-player-view
+            class="mt-10"
+            .gameMode=${this.gameMode}
+            .clients=${this.clients}
+            .lobbyCreatorClientID=${this.lobbyCreatorClientID}
+            .currentClientID=${this.lobbyCreatorClientID}
+            .teamCount=${this.teamCount}
+            .nationCount=${this.nations}
+            .onKickPlayer=${this.publiclyListed
+              ? undefined
+              : (clientID: string) => this.kickPlayer(clientID)}
+            .onToggleNameReveal=${this.publiclyListed
+              ? undefined
+              : (clientID: string) => this.toggleNameReveal(clientID)}
+            .nameReveals=${this.nameReveals}
+            .anonymizeNames=${this.anonymizeNames}
+          ></lobby-player-view>
+        </div>
+
+        <!-- Player List / footer -->
+        <div class="p-6 pt-4 border-t border-white/10 bg-black/20 shrink-0">
+          <o-button
+            variant=${secondsRemaining !== null ? "warning" : "primary"}
+            width="block"
+            size="lg"
+            .title=${statusLabel}
+            .uppercase=${secondsRemaining === null}
+            ?disable=${this.queued ||
+            (this.lobbyStartAt === null && this.clients.length < 2)}
+            @click=${this.toggleGameStartTimer}
+          ></o-button>
+        </div>
+
+        ${this.showListLobbyDialog
+          ? html`<list-lobby-dialog
+              .currentPlayers=${this.clients.length}
+              @cancel=${() => (this.showListLobbyDialog = false)}
+              @confirm=${(e: CustomEvent<ListLobbyOptions>) => {
+                this.showListLobbyDialog = false;
+                void this.handlePublicListingToggle(true, e.detail);
+              }}
+            ></list-lobby-dialog>`
+          : ""}
+        ${this.showQueueConfirm && this.queuePriceHard !== null
+          ? html`<confirm-dialog
+              .heading=${translateText("host_modal.queue_confirm_title")}
+              .message=${translateText("host_modal.queue_confirm_body", {
+                price: this.queuePriceHard,
+              })}
+              variant="warning"
+              .confirmText=${translateText("host_modal.queue_confirm")}
+              @cancel=${() => (this.showQueueConfirm = false)}
+              @confirm=${() => {
+                this.showQueueConfirm = false;
+                void this.handleQueue();
+              }}
+            ></confirm-dialog>`
+          : ""}
+        <insufficient-currency-dialog
+          .info=${this.insufficientInfo}
+          @close=${() => (this.insufficientInfo = null)}
+        ></insufficient-currency-dialog>
+        ${this.showSubscriptionRequired
+          ? html`<confirm-dialog
+              .heading=${translateText(
+                "host_modal.subscription_required_title",
+              )}
+              .message=${translateText("host_modal.subscription_required_body")}
+              variant="warning"
+              .showClose=${true}
+              .buttons=${"confirmOnly"}
+              .confirmText=${translateText("host_modal.view_subscriptions")}
+              @cancel=${() => (this.showSubscriptionRequired = false)}
+              @confirm=${() => {
+                this.showSubscriptionRequired = false;
+                window.location.href = "/#modal=store&tab=subscriptions";
+              }}
+            ></confirm-dialog>`
+          : ""}
+      </div>
+    `;
+  }
+
+  protected onOpen(args?: Record<string, unknown>): void {
+    // Re-armed here (not in onClose's reset) so that once
+    // closeWithoutLeaving() disarms it, no close cascade — e.g. another
+    // modal's close() navigating via showPage, which force-closes this one —
+    // can re-arm it and disconnect the host mid game-start.
+    this.leaveLobbyOnClose = true;
+    this.startLobbyUpdates();
+    void getUserMe().then((userMe) => {
+      // Dev skips the entitlement gate (matching the server) so the
+      // listing flow is testable locally.
+      this.canListPublicly =
+        ClientEnv.env() === GameEnv.Dev ||
+        (userMe !== false && userMe.player.canCreatePublicLobbies);
+      this.hardBalance =
+        userMe === false ? 0 : (userMe.player.currency?.hard ?? 0);
+    });
+    void fetchCosmetics().then((cosmetics) => {
+      this.queuePriceHard = cosmetics?.lobbyQueue?.priceHard ?? null;
+    });
+
+    // Attach mode: the server already minted this successor lobby with us as
+    // creator (win-screen "New lobby" flow), so bind to the existing id instead
+    // of creating another game.
+    const existingLobbyId =
+      typeof args?.existingLobbyId === "string" ? args.existingLobbyId : null;
+    if (existingLobbyId !== null) {
+      this.attachToExistingLobby(existingLobbyId).catch(() => {
+        // Clear clipboard so the host doesn't accidentally share a dead link,
+        // matching the createLobby() failure path below.
+        void navigator.clipboard.writeText("").catch(() => {});
+      });
+      this.loadNationCount();
+      return;
+    }
+
+    // The server mints the game id, so we don't know it until createLobby
+    // resolves. clientID is assigned by the server when we join the lobby.
+
+    // Pass auth token for creator identification (server extracts persistentID from it)
+    createLobby()
+      .then(async ({ lobby, creatorToken }) => {
         this.lobbyId = lobby.gameID;
-        // join lobby
+        if (!isValidGameID(this.lobbyId)) {
+          throw new Error(`Invalid lobby ID format: ${this.lobbyId}`);
+        }
+        crazyGamesSDK.showInviteButton(this.lobbyId);
+
+        // Now that we have the id, build and copy the share link. If lobby
+        // creation fails, the catch below clears the clipboard.
+        const url = await this.constructUrl();
+        this.updateLobbyHistory(url);
+        await this.updateComplete;
+        void (this.querySelector("copy-button") as CopyButton)?.handleCopy();
+        return creatorToken;
       })
-      .then(() => {
+      .then((creatorToken) => {
         this.dispatchEvent(
           new CustomEvent("join-lobby", {
             detail: {
               gameID: this.lobbyId,
-              clientID: this.lobbyCreatorClientID,
+              source: "host",
+              creatorToken,
             } as JoinLobbyEvent,
             bubbles: true,
             composed: true,
           }),
         );
-        // Show invite button after lobby is created
-        this.showInvite();
+      })
+      .catch(() => {
+        // Clear clipboard so the host doesn't accidentally share a dead link
+        void navigator.clipboard.writeText("").catch(() => {});
       });
-    this.modalEl?.open();
-    this.playersInterval = setInterval(() => this.pollPlayers(), 1000);
+    // BaseModal.firstUpdated() owns modalEl.onClose so the o-modal close path
+    // (backdrop / close button) runs confirmBeforeClose(). Don't override it
+    // here — doing so would bypass the leave-lobby confirmation.
+    this.loadNationCount();
   }
 
-  public close() {
-    this.modalEl?.close();
-    this.copySuccess = false;
-    if (this.playersInterval) {
-      clearInterval(this.playersInterval);
-      this.playersInterval = null;
+  // Bind the host view to a lobby the server already created (the successor of a
+  // finished game). Mirrors the createLobby() success path, minus the creation.
+  private async attachToExistingLobby(lobbyId: string): Promise<void> {
+    if (!isValidGameID(lobbyId)) {
+      throw new Error(`Invalid lobby ID format: ${lobbyId}`);
     }
-    // Clear any pending bot updates
+    this.lobbyId = lobbyId;
+    crazyGamesSDK.showInviteButton(this.lobbyId);
+
+    const url = await this.constructUrl();
+    this.updateLobbyHistory(url);
+    await this.updateComplete;
+    void (this.querySelector("copy-button") as CopyButton)?.handleCopy();
+
+    this.dispatchEvent(
+      new CustomEvent("join-lobby", {
+        detail: {
+          gameID: this.lobbyId,
+          source: "host",
+        } as JoinLobbyEvent,
+        bubbles: true,
+        composed: true,
+      }),
+    );
+  }
+
+  private leaveLobby() {
+    if (!this.lobbyId) {
+      return;
+    }
+    this.dispatchEvent(
+      new CustomEvent("leave-lobby", {
+        detail: { lobby: this.lobbyId },
+        bubbles: true,
+        composed: true,
+      }),
+    );
+  }
+
+  // Close as part of the lobby -> game transition (e.g. auto-start of a
+  // listed lobby): the host is entering the game, not leaving the lobby, so
+  // closing must not disconnect them (the server would tear the lobby down).
+  // disarmLeaveOnClose is separate because closing ANY page-modal navigates
+  // via showPage, which force-closes the currently visible page — so all
+  // lobby modals must be disarmed before any of them is closed.
+  public disarmLeaveOnClose() {
+    this.leaveLobbyOnClose = false;
+  }
+
+  public closeWithoutLeaving() {
+    this.disarmLeaveOnClose();
+    this.close();
+  }
+
+  public confirmBeforeClose(): boolean | Promise<boolean> {
+    return this.confirmClose(translateText("host_modal.leave_confirmation"));
+  }
+
+  protected onClose(): void {
+    console.log("Closing host lobby modal");
+    this.stopLobbyUpdates();
+    if (this.leaveLobbyOnClose) {
+      this.leaveLobby();
+      this.updateHistory("/"); // Reset URL to base
+    }
+    crazyGamesSDK.hideInviteButton();
+
+    // Clean up timers and resources
     if (this.botsUpdateTimer !== null) {
       clearTimeout(this.botsUpdateTimer);
       this.botsUpdateTimer = null;
     }
-    // Hide invite button when closing
-    this.hideInvite();
+    if (this.nationsUpdateTimer !== null) {
+      clearTimeout(this.nationsUpdateTimer);
+      this.nationsUpdateTimer = null;
+    }
+
+    // Reset all transient form state to ensure clean slate
+    this.selectedMap = GameMapType.World;
+    this.selectedDifficulty = Difficulty.Easy;
+    this.nations = 0;
+    this.defaultNationCount = 0;
+    this.gameMode = GameMode.FFA;
+    this.teamCount = 2;
+    this.bots = 400;
+    this.spawnImmunity = false;
+    this.spawnImmunityDurationMinutes = undefined;
+    this.infiniteGold = false;
+    this.donateGold = false;
+    this.infiniteTroops = false;
+    this.donateTroops = false;
+    this.maxTimer = false;
+    this.maxTimerValue = undefined;
+    this.startDelayValue = 3;
+    this.instantBuild = false;
+    this.randomSpawn = false;
+    this.compactMap = false;
+    this.useRandomMap = false;
+    this.disabledUnits = [];
+    this.lobbyId = "";
+    this.clients = [];
+    this.lobbyCreatorClientID = "";
+    this.goldMultiplier = false;
+    this.goldMultiplierValue = undefined;
+    this.startingGold = false;
+    this.startingGoldValue = undefined;
+    this.customAlliances = false;
+    this.customAllianceMinutes = undefined;
+    this.doomsdayClock = false;
+    this.doomsdayClockSpeed = "normal";
+    this.overtime = false;
+    this.overtimeStartMinutes = undefined;
+    this.anonymizeNames = false;
+    this.nameReveals = [];
+    this.whitelistEnabled = false;
+    this.allowedPublicIds = "";
+    this.waterNukes = false;
+    this.hostCheatsEnabled = false;
+    this.hostCheatInfiniteGold = false;
+    this.hostCheatInfiniteTroops = false;
+    this.hostCheatGoldMultiplier = false;
+    this.hostCheatGoldMultiplierValue = undefined;
+    this.hostCheatStartingGold = false;
+    this.hostCheatStartingGoldValue = undefined;
+    this.publiclyListed = false;
+    this.showSubscriptionRequired = false;
+    this.showListLobbyDialog = false;
+    this.queued = false;
+    this.queueRequestInFlight = false;
+    this.showQueueConfirm = false;
+    this.insufficientInfo = null;
+    this.autoStartAt = null;
   }
 
-  private async handleRandomMapToggle() {
+  private async handleSelectRandomMap() {
     this.useRandomMap = true;
+    this.selectedMap = getRandomMapType();
+    await this.loadNationCount();
     this.putGameConfig();
   }
+
+  private handleConfigRandomMapSelected = () => {
+    void this.handleSelectRandomMap();
+  };
 
   private async handleMapSelection(value: GameMapType) {
     this.selectedMap = value;
     this.useRandomMap = false;
+    await this.loadNationCount();
     this.putGameConfig();
   }
+
+  private handleConfigMapSelected = (e: Event) => {
+    const customEvent = e as CustomEvent<{ map: GameMapType }>;
+    void this.handleMapSelection(customEvent.detail.map);
+  };
 
   private async handleDifficultySelection(value: Difficulty) {
     this.selectedDifficulty = value;
     this.putGameConfig();
   }
 
+  private handleConfigDifficultySelected = (e: Event) => {
+    const customEvent = e as CustomEvent<{ difficulty: Difficulty }>;
+    void this.handleDifficultySelection(customEvent.detail.difficulty);
+  };
+
+  private handleConfigDoomsdayClockSpeedSelected = (e: Event) => {
+    const customEvent = e as CustomEvent<{ speed: DoomsdayClockSpeed }>;
+    this.doomsdayClockSpeed = customEvent.detail.speed;
+    this.putGameConfig();
+  };
+
+  private handleConfigGameModeSelected = (e: Event) => {
+    const customEvent = e as CustomEvent<{ mode: GameMode }>;
+    void this.handleGameModeSelection(customEvent.detail.mode);
+  };
+
+  private handleConfigTeamCountSelected = (e: Event) => {
+    const customEvent = e as CustomEvent<{ count: TeamCountConfig }>;
+    void this.handleTeamCountSelection(customEvent.detail.count);
+  };
+
+  private handleConfigOptionToggleChanged = (e: Event) => {
+    const customEvent = e as CustomEvent<{
+      labelKey: string;
+      checked: boolean;
+    }>;
+    const { labelKey, checked } = customEvent.detail;
+
+    switch (labelKey) {
+      case "game_settings.instant_build":
+        this.handleInstantBuildChange(checked);
+        break;
+      case "game_settings.random_spawn":
+        this.handleRandomSpawnChange(checked);
+        break;
+      case "host_modal.donate_gold":
+        this.handleDonateGoldChange(checked);
+        break;
+      case "host_modal.donate_troops":
+        this.handleDonateTroopsChange(checked);
+        break;
+      case "game_settings.infinite_gold":
+        this.handleInfiniteGoldChange(checked);
+        break;
+      case "game_settings.infinite_troops":
+        this.handleInfiniteTroopsChange(checked);
+        break;
+      case "game_settings.compact_map":
+        this.handleCompactMapChange(checked);
+        break;
+      case "host_modal.anonymous_players":
+        this.anonymizeNames = checked;
+        this.putGameConfig();
+        break;
+      case "game_settings.water_nukes":
+        this.waterNukes = checked;
+        this.putGameConfig();
+        break;
+      case "game_settings.doomsday_clock":
+        this.doomsdayClock = checked;
+        this.putGameConfig();
+        break;
+      case "host_modal.host_cheats":
+        this.hostCheatsEnabled = checked;
+        this.putGameConfig();
+        break;
+      default:
+        break;
+    }
+  };
+
+  private handleConfigHostCheatToggleChanged = (e: Event) => {
+    const customEvent = e as CustomEvent<{
+      labelKey: string;
+      checked: boolean;
+    }>;
+    const { labelKey, checked } = customEvent.detail;
+
+    switch (labelKey) {
+      case "game_settings.infinite_gold":
+        this.hostCheatInfiniteGold = checked;
+        this.putGameConfig();
+        break;
+      case "game_settings.infinite_troops":
+        this.hostCheatInfiniteTroops = checked;
+        this.putGameConfig();
+        break;
+      default:
+        break;
+    }
+  };
+
+  private handleConfigUnitToggleChanged = (e: Event) => {
+    const customEvent = e as CustomEvent<{ unit: UnitType; checked: boolean }>;
+    const { unit, checked } = customEvent.detail;
+    this.disabledUnits = getUpdatedDisabledUnits(
+      this.disabledUnits,
+      unit,
+      checked,
+    );
+    this.putGameConfig();
+  };
+
   // Modified to include debouncing
-  private handleBotsChange(e: Event) {
-    const value = parseInt((e.target as HTMLInputElement).value);
+  private handleBotsChange = (e: Event) => {
+    const customEvent = e as CustomEvent<{ value: number }>;
+    const value = customEvent.detail.value;
     if (isNaN(value) || value < 0 || value > 400) {
       return;
     }
@@ -627,46 +1168,306 @@ export class HostLobbyModal extends LitElement {
       this.putGameConfig();
       this.botsUpdateTimer = null;
     }, 300);
-  }
+  };
 
-  private handleInstantBuildChange(e: Event) {
-    this.instantBuild = Boolean((e.target as HTMLInputElement).checked);
+  private handleInstantBuildChange = (val: boolean) => {
+    this.instantBuild = val;
     this.putGameConfig();
-  }
+  };
 
-  private handleInfiniteGoldChange(e: Event) {
-    this.infiniteGold = Boolean((e.target as HTMLInputElement).checked);
+  private handleMaxTimerToggle = (
+    checked: boolean,
+    value: number | string | undefined,
+  ) => {
+    this.maxTimer = checked;
+    this.maxTimerValue = toOptionalNumber(value);
     this.putGameConfig();
-  }
+  };
 
-  private handleDonateGoldChange(e: Event) {
-    this.donateGold = Boolean((e.target as HTMLInputElement).checked);
+  private handleOvertimeToggle = (
+    checked: boolean,
+    value: number | string | undefined,
+  ) => {
+    this.overtime = checked;
+    this.overtimeStartMinutes = toOptionalNumber(value);
     this.putGameConfig();
-  }
+  };
 
-  private handleInfiniteTroopsChange(e: Event) {
-    this.infiniteTroops = Boolean((e.target as HTMLInputElement).checked);
-    this.putGameConfig();
-  }
+  private handleOvertimeMinutesKeyDown = (e: KeyboardEvent) => {
+    preventDisallowedKeys(e, ["-", "+", "e"]);
+  };
 
-  private handleCompactMapChange(e: Event) {
-    this.compactMap = Boolean((e.target as HTMLInputElement).checked);
+  private handleOvertimeMinutesInput = (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    const value = parseBoundedIntegerFromInput(input, {
+      min: 1,
+      max: 120,
+      stripPattern: /[e+-]/gi,
+    });
+    if (value === undefined) {
+      return;
+    }
+    this.overtimeStartMinutes = value;
     this.putGameConfig();
-  }
+  };
 
-  private handleDonateTroopsChange(e: Event) {
-    this.donateTroops = Boolean((e.target as HTMLInputElement).checked);
+  private handleSpawnImmunityToggle = (
+    checked: boolean,
+    value: number | string | undefined,
+  ) => {
+    this.spawnImmunity = checked;
+    this.spawnImmunityDurationMinutes = toOptionalNumber(value);
     this.putGameConfig();
-  }
+  };
 
-  private async handleDisableNPCsChange(e: Event) {
-    this.disableNPCs = Boolean((e.target as HTMLInputElement).checked);
-    console.log(`updating disable npcs to ${this.disableNPCs}`);
+  private handleGoldMultiplierToggle = (
+    checked: boolean,
+    value: number | string | undefined,
+  ) => {
+    this.goldMultiplier = checked;
+    this.goldMultiplierValue = toOptionalNumber(value);
     this.putGameConfig();
-  }
+  };
+
+  private handleStartingGoldToggle = (
+    checked: boolean,
+    value: number | string | undefined,
+  ) => {
+    this.startingGold = checked;
+    this.startingGoldValue = toOptionalNumber(value);
+    this.putGameConfig();
+  };
+
+  private handleSpawnImmunityDurationKeyDown = (e: KeyboardEvent) => {
+    preventDisallowedKeys(e, ["-", "+", "e", "E"]);
+  };
+
+  private handleSpawnImmunityDurationInput = (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    const value = parseBoundedIntegerFromInput(input, { min: 0, max: 120 });
+    if (value === undefined) {
+      return;
+    }
+    this.spawnImmunityDurationMinutes = value;
+    this.putGameConfig();
+  };
+
+  private handleCustomAlliancesToggle = (
+    checked: boolean,
+    value: number | string | undefined,
+  ) => {
+    this.customAlliances = checked;
+    this.customAllianceMinutes = toOptionalNumber(value);
+    this.putGameConfig();
+  };
+
+  private handleCustomAllianceMinutesKeyDown = (e: KeyboardEvent) => {
+    preventDisallowedKeys(e, ["-", "+", "e", "E"]);
+  };
+
+  private handleCustomAllianceMinutesInput = (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    const value = parseBoundedIntegerFromInput(input, { min: 0, max: 15 });
+    if (value === undefined) {
+      return;
+    }
+    this.customAllianceMinutes = value;
+    this.putGameConfig();
+  };
+
+  private handleGoldMultiplierValueKeyDown = (e: KeyboardEvent) => {
+    preventDisallowedKeys(e, ["+", "-", "e", "E"]);
+  };
+
+  private handleGoldMultiplierValueChanges = (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    const value = parseBoundedFloatFromInput(input, { min: 0.1, max: 1000 });
+
+    if (value === undefined) {
+      this.goldMultiplierValue = undefined;
+      input.value = "";
+    } else {
+      this.goldMultiplierValue = value;
+    }
+    this.putGameConfig();
+  };
+
+  private handleStartingGoldValueKeyDown = (e: KeyboardEvent) => {
+    preventDisallowedKeys(e, ["-", "+", "e", "E"]);
+  };
+
+  private handleStartingGoldValueChanges = (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    const value = parseBoundedFloatFromInput(input, {
+      min: 0.1,
+      max: 1000,
+    });
+
+    if (value === undefined) {
+      this.startingGoldValue = undefined;
+      input.value = "";
+    } else {
+      this.startingGoldValue = value;
+    }
+    this.putGameConfig();
+  };
+
+  private handleHostCheatGoldMultiplierToggle = (
+    checked: boolean,
+    value: number | string | undefined,
+  ) => {
+    this.hostCheatGoldMultiplier = checked;
+    this.hostCheatGoldMultiplierValue = toOptionalNumber(value);
+    this.putGameConfig();
+  };
+
+  private handleHostCheatGoldMultiplierValueKeyDown = (e: KeyboardEvent) => {
+    preventDisallowedKeys(e, ["+", "-", "e", "E"]);
+  };
+
+  private handleHostCheatGoldMultiplierValueChanges = (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    const value = parseBoundedFloatFromInput(input, { min: 0.1, max: 1000 });
+
+    if (value === undefined) {
+      this.hostCheatGoldMultiplierValue = undefined;
+      input.value = "";
+    } else {
+      this.hostCheatGoldMultiplierValue = value;
+    }
+    this.putGameConfig();
+  };
+
+  private handleHostCheatStartingGoldToggle = (
+    checked: boolean,
+    value: number | string | undefined,
+  ) => {
+    this.hostCheatStartingGold = checked;
+    this.hostCheatStartingGoldValue = toOptionalNumber(value);
+    this.putGameConfig();
+  };
+
+  private handleHostCheatStartingGoldValueKeyDown = (e: KeyboardEvent) => {
+    preventDisallowedKeys(e, ["-", "+", "e", "E"]);
+  };
+
+  private handleHostCheatStartingGoldValueChanges = (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    const value = parseBoundedFloatFromInput(input, {
+      min: 0.1,
+      max: 1000,
+    });
+
+    if (value === undefined) {
+      this.hostCheatStartingGoldValue = undefined;
+      input.value = "";
+    } else {
+      this.hostCheatStartingGoldValue = value;
+    }
+    this.putGameConfig();
+  };
+
+  private handleRandomSpawnChange = (val: boolean) => {
+    this.randomSpawn = val;
+    this.putGameConfig();
+  };
+
+  private handleInfiniteGoldChange = (val: boolean) => {
+    this.infiniteGold = val;
+    this.putGameConfig();
+  };
+
+  private handleDonateGoldChange = (val: boolean) => {
+    this.donateGold = val;
+    this.putGameConfig();
+  };
+
+  private handleInfiniteTroopsChange = (val: boolean) => {
+    this.infiniteTroops = val;
+    this.putGameConfig();
+  };
+
+  private handleCompactMapChange = (val: boolean) => {
+    this.compactMap = val;
+    this.bots = getBotsForCompactMap(this.bots, val);
+    this.nations = getNationsForCompactMap(
+      this.nations,
+      this.defaultNationCount,
+      val,
+    );
+    this.putGameConfig();
+  };
+
+  private handleDonateTroopsChange = (val: boolean) => {
+    this.donateTroops = val;
+    this.putGameConfig();
+  };
+
+  private handleMaxTimerValueKeyDown = (e: KeyboardEvent) => {
+    preventDisallowedKeys(e, ["-", "+", "e"]);
+  };
+
+  private handleMaxTimerValueChanges = (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    const value = parseBoundedIntegerFromInput(input, {
+      min: 1,
+      max: 120,
+      stripPattern: /[e+-]/gi,
+    });
+
+    if (value === undefined) {
+      return;
+    }
+    this.maxTimerValue = value;
+    this.putGameConfig();
+  };
+
+  private handleStartDelayValueKeyDown = (e: KeyboardEvent) => {
+    preventDisallowedKeys(e, ["-", "+", "e", "E", "."]);
+  };
+
+  private handleStartDelayValueChanges = (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    const value = parseBoundedIntegerFromInput(input, {
+      min: 0,
+      max: 600,
+    });
+
+    if (value === undefined) {
+      this.startDelayValue = undefined;
+      input.value = "";
+    } else {
+      this.startDelayValue = value;
+    }
+    this.putGameConfig();
+  };
+
+  private handleNationsChange = (e: Event) => {
+    const customEvent = e as CustomEvent<{ value: number }>;
+    const value = customEvent.detail.value;
+    if (isNaN(value) || value < 0 || value > 400) {
+      return;
+    }
+    this.nations = value;
+
+    if (this.nationsUpdateTimer !== null) {
+      clearTimeout(this.nationsUpdateTimer);
+    }
+    this.nationsUpdateTimer = window.setTimeout(() => {
+      this.putGameConfig();
+      this.nationsUpdateTimer = null;
+    }, 300);
+  };
 
   private async handleGameModeSelection(value: GameMode) {
     this.gameMode = value;
+    if (this.gameMode === GameMode.Team) {
+      this.donateGold = true;
+      this.donateTroops = true;
+    } else {
+      this.donateGold = false;
+      this.donateTroops = false;
+    }
     this.putGameConfig();
   }
 
@@ -675,114 +1476,175 @@ export class HostLobbyModal extends LitElement {
     this.putGameConfig();
   }
 
-  private async handleEconomyModeSelection(value: GameEconomyMode) {
-    this.economyMode = value;
+  private handleWhitelistToggle = (checked: boolean) => {
+    this.whitelistEnabled = checked;
     this.putGameConfig();
+  };
+
+  // Server-authoritative: it re-verifies the subscription and enforces the
+  // listing limits, so a failed request reverts the toggle.
+  private async handlePublicListingToggle(
+    checked: boolean,
+    options?: ListLobbyOptions,
+  ) {
+    this.listingRequestInFlight = true;
+    this.publiclyListed = checked;
+    const result = await setLobbyListed(this.lobbyId, checked, options);
+    if (result.ok) {
+      this.publiclyListed = result.listed;
+    } else {
+      this.publiclyListed = !checked;
+      this.showListingError(result.error);
+    }
+    this.listingRequestInFlight = false;
+  }
+
+  private showListingError(serverError?: string) {
+    let key = "private_lobby.listing_failed";
+    if (serverError === "subscription_required") {
+      key = "private_lobby.listing_requires_subscription";
+    } else if (serverError === "listing_limit_reached") {
+      key = "private_lobby.listing_limit_reached";
+    } else if (serverError === "listing_whitelist_enabled") {
+      key = "private_lobby.listing_whitelist_enabled";
+    } else if (serverError === "listing_host_cheats_enabled") {
+      key = "private_lobby.listing_host_cheats_enabled";
+    } else if (serverError === "listing_full") {
+      key = "private_lobby.listing_full";
+    } else if (serverError === "listing_max_players_too_low") {
+      key = "private_lobby.listing_max_players_too_low";
+    }
+    showToast(translateText(key), "red", 3000);
+  }
+
+  private handleAllowedPublicIdsChange = (e: Event) => {
+    this.allowedPublicIds = (e.target as HTMLInputElement).value;
+    this.putGameConfig();
+  };
+
+  // Comma/space/newline-separated publicIds, capped at the 200 the schema
+  // allows so a large paste can't make the config update fail validation.
+  // Undefined when empty (no allowlist).
+  private parseAllowedPublicIds(): string[] | undefined {
+    const ids = this.allowedPublicIds
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
+      .slice(0, 200);
+    return ids.length > 0 ? ids : undefined;
   }
 
   private async putGameConfig() {
-    const config = await getServerConfigFromClient();
-    const response = await fetch(
-      `${window.location.origin}/${config.workerPath(this.lobbyId)}/api/game/${this.lobbyId}`,
-      {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
+    const spawnImmunityTicks = this.spawnImmunityDurationMinutes
+      ? this.spawnImmunityDurationMinutes * 60 * 10
+      : 0;
+    const url = await this.constructUrl();
+    this.updateLobbyHistory(url);
+    this.dispatchEvent(
+      new CustomEvent("update-game-config", {
+        detail: {
+          config: {
+            gameMap: this.selectedMap,
+            gameMapSize: this.compactMap
+              ? GameMapSize.Compact
+              : GameMapSize.Normal,
+            difficulty: this.selectedDifficulty,
+            bots: this.bots,
+            infiniteGold: this.infiniteGold,
+            donateGold: this.donateGold,
+            infiniteTroops: this.infiniteTroops,
+            donateTroops: this.donateTroops,
+            instantBuild: this.instantBuild,
+            randomSpawn: this.randomSpawn,
+            gameMode: this.gameMode,
+            disabledUnits: this.disabledUnits,
+            spawnImmunityDuration: this.spawnImmunity
+              ? spawnImmunityTicks
+              : null,
+            playerTeams: this.teamCount,
+            nations: sliderToNationsConfig(
+              this.nations,
+              this.defaultNationCount,
+            ),
+            maxTimerValue: this.maxTimer === true ? this.maxTimerValue : null,
+            startDelay: this.startDelayValue,
+            goldMultiplier:
+              this.goldMultiplier === true ? this.goldMultiplierValue : null,
+            startingGold:
+              this.startingGold === true && this.startingGoldValue !== undefined
+                ? Math.round(this.startingGoldValue * 1_000_000)
+                : null,
+            customAllianceDuration: this.customAlliances
+              ? (this.customAllianceMinutes ?? 0)
+              : null,
+            // Send {enabled:false} (not undefined) when off: undefined is dropped
+            // by JSON.stringify, so the server's "!== undefined" merge would keep a
+            // previously-enabled config and the toggle could never turn off.
+            doomsdayClock: this.doomsdayClock
+              ? { enabled: true, speed: this.doomsdayClockSpeed }
+              : { enabled: false },
+            // Same {enabled:false} rule as doomsdayClock above: undefined is
+            // dropped by JSON.stringify, so the toggle could never turn off.
+            overtime: this.overtime
+              ? {
+                  enabled: true,
+                  startMinutes: this.overtimeStartMinutes ?? 30,
+                }
+              : { enabled: false },
+            anonymizeNames: this.anonymizeNames,
+            nameReveals: this.nameReveals,
+            allowedPublicIds: this.whitelistEnabled
+              ? (this.parseAllowedPublicIds() ?? [])
+              : [],
+            waterNukes: this.waterNukes ? true : null,
+            hostCheats: this.hostCheatsEnabled
+              ? {
+                  infiniteGold: this.hostCheatInfiniteGold || undefined,
+                  infiniteTroops: this.hostCheatInfiniteTroops || undefined,
+                  goldMultiplier:
+                    this.hostCheatGoldMultiplier === true
+                      ? this.hostCheatGoldMultiplierValue
+                      : null,
+                  startingGold:
+                    this.hostCheatStartingGold === true &&
+                    this.hostCheatStartingGoldValue !== undefined
+                      ? Math.round(this.hostCheatStartingGoldValue * 1_000_000)
+                      : null,
+                }
+              : undefined,
+          } satisfies Partial<GameConfig>,
         },
-        body: JSON.stringify({
-          gameMap: this.selectedMap,
-          gameMapSize: this.compactMap
-            ? GameMapSize.Compact
-            : GameMapSize.Normal,
-          difficulty: this.selectedDifficulty,
-          disableNPCs: this.disableNPCs,
-          bots: this.bots,
-          infiniteGold: this.infiniteGold,
-          donateGold: this.donateGold,
-          infiniteTroops: this.infiniteTroops,
-          donateTroops: this.donateTroops,
-          instantBuild: this.instantBuild,
-          gameMode: this.gameMode,
-          disabledUnits: this.disabledUnits,
-          playerTeams: this.teamCount,
-          economyMode: this.economyMode,
-        } satisfies Partial<GameConfig>),
-      },
+        bubbles: true,
+        composed: true,
+      }),
     );
-    return response;
   }
 
-  private toggleUnit(unit: UnitType, checked: boolean): void {
-    console.log(`Toggling unit type: ${unit} to ${checked}`);
-    this.disabledUnits = checked
-      ? [...this.disabledUnits, unit]
-      : this.disabledUnits.filter((u) => u !== unit);
-
+  private toggleNameReveal(clientID: string) {
+    this.nameReveals = this.nameReveals.includes(clientID)
+      ? this.nameReveals.filter((c) => c !== clientID)
+      : [...this.nameReveals, clientID];
     this.putGameConfig();
   }
 
-  private getRandomMap(): GameMapType {
-    const maps = Object.values(GameMapType);
-    const randIdx = Math.floor(Math.random() * maps.length);
-    return maps[randIdx] as GameMapType;
-  }
-
-  private async startGame() {
-    if (this.useRandomMap) {
-      this.selectedMap = this.getRandomMap();
-    }
-
+  private async toggleGameStartTimer() {
     await this.putGameConfig();
     console.log(
       `Starting private game with map: ${GameMapType[this.selectedMap as keyof typeof GameMapType]} ${this.useRandomMap ? " (Randomly selected)" : ""}`,
     );
-    this.close();
-    const config = await getServerConfigFromClient();
-    const response = await fetch(
-      `${window.location.origin}/${config.workerPath(this.lobbyId)}/api/start_game/${this.lobbyId}`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-      },
+
+    // If the modal closes as part of starting the game, do not leave the lobby
+    this.leaveLobbyOnClose = false;
+
+    this.dispatchEvent(
+      new CustomEvent("toggle_game_start_timer", {
+        bubbles: true,
+        composed: true,
+      }),
     );
-    return response;
-  }
-
-  private async copyToClipboard() {
-    try {
-      //TODO: Convert id to url and copy
-      await navigator.clipboard.writeText(
-        `${location.origin}/#join=${this.lobbyId}`,
-      );
-      this.copySuccess = true;
-      setTimeout(() => {
-        this.copySuccess = false;
-      }, 2000);
-    } catch (err) {
-      console.error(`Failed to copy text: ${err}`);
-    }
-  }
-
-  private async pollPlayers() {
-    const config = await getServerConfigFromClient();
-    fetch(`/${config.workerPath(this.lobbyId)}/api/game/${this.lobbyId}`, {
-      method: "GET",
-      headers: {
-        "Content-Type": "application/json",
-      },
-    })
-      .then((response) => response.json())
-      .then((data: GameInfo) => {
-        console.log(`got game info response: ${JSON.stringify(data)}`);
-
-        this.clients = data.clients ?? [];
-      });
   }
 
   private kickPlayer(clientID: string) {
-    // Dispatch event to be handled by WebSocket instead of HTTP
     this.dispatchEvent(
       new CustomEvent("kick-player", {
         detail: { target: clientID },
@@ -792,55 +1654,21 @@ export class HostLobbyModal extends LitElement {
     );
   }
 
-  private showInvite() {
-    if (!this.lobbyId) return;
-
-    const inviteParams = {
-      roomId: this.lobbyId,
-    };
-
-    // Show the CrazyGames invite button
-    CrazySDK.showInviteButton(inviteParams, (error, link) => {
-      if (error) {
-        console.log("Invite button error:", error);
-      } else {
-        console.log("Invite button shown with link:", link);
+  private async loadNationCount() {
+    const currentMap = this.selectedMap;
+    try {
+      const mapData = this.mapLoader.getMapData(currentMap);
+      const manifest = await mapData.manifest();
+      // Only update if the map hasn't changed
+      if (this.selectedMap === currentMap) {
+        this.defaultNationCount = manifest.nations.length;
+        this.nations = this.compactMap
+          ? Math.max(0, Math.floor(manifest.nations.length * 0.25))
+          : manifest.nations.length;
       }
-    });
-  }
-
-  private hideInvite() {
-    CrazySDK.hideInviteButton();
-  }
-}
-
-async function createLobby(creatorClientID: string): Promise<GameInfo> {
-  const config = await getServerConfigFromClient();
-  try {
-    const id = generateID();
-    const response = await fetch(
-      `/${config.workerPath(id)}/api/create_game/${id}?creatorClientID=${encodeURIComponent(creatorClientID)}`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        // body: JSON.stringify(data), // Include this if you need to send data
-      },
-    );
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error("Server error response:", errorText);
-      throw new Error(`HTTP error! status: ${response.status}`);
+    } catch (error) {
+      console.warn("Failed to load nation count", error);
+      // Leave existing values unchanged so the UI stays consistent
     }
-
-    const data = await response.json();
-    console.log("Success:", data);
-
-    return data as GameInfo;
-  } catch (error) {
-    console.error("Error creating lobby:", error);
-    throw error;
   }
 }

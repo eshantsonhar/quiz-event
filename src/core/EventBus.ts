@@ -1,12 +1,11 @@
 export type GameEvent = object;
 
-export type EventConstructor<T extends GameEvent = GameEvent> = new (
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  ...args: any[]
-) => T;
+export interface EventConstructor<T extends GameEvent = GameEvent> {
+  new (...args: any[]): T;
+}
 
 export class EventBus {
-  private readonly listeners: Map<EventConstructor, Array<(event: GameEvent) => void>> =
+  private listeners: Map<EventConstructor, Array<(event: GameEvent) => void>> =
     new Map();
 
   emit<T extends GameEvent>(event: T): void {
@@ -23,11 +22,10 @@ export class EventBus {
     eventType: EventConstructor<T>,
     callback: (event: T) => void,
   ): void {
-    let callbacks = this.listeners.get(eventType);
-    if (callbacks === undefined) {
-      callbacks = [];
-      this.listeners.set(eventType, callbacks);
+    if (!this.listeners.has(eventType)) {
+      this.listeners.set(eventType, []);
     }
+    const callbacks = this.listeners.get(eventType)!;
     callbacks.push(callback as (event: GameEvent) => void);
   }
 

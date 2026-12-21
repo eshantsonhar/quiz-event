@@ -1,20 +1,19 @@
 import {
-  Game,
-  Player,
-  TerraNullius,
-  Tick,
-  UnitType,
-} from "../../src/core/game/Game";
-import { DefaultConfig } from "../../src/core/configuration/DefaultConfig";
-import { NukeMagnitude } from "../../src/core/configuration/Config";
-import { TileRef } from "../../src/core/game/GameMap";
+  AttackLogicInput,
+  AttackLogicResult,
+  Config,
+  NukeMagnitude,
+} from "../../src/core/configuration/Config";
+import { Tick, UnitType } from "../../src/core/game/Game";
 
-export class TestConfig extends DefaultConfig {
-  private _proximityBonusPortsNb = 0;
-  private _defaultNukeSpeed = 4;
+export class TestConfig extends Config {
+  private _proximityBonusPortsNb: number = 0;
+  private _defaultNukeSpeed: number = 4;
+  private _spawnImmunityDuration: number = 0;
+  private _nationSpawnImmunityDuration: number = 0;
 
-  samHittingChance(): number {
-    return 1;
+  disableNavMesh(): boolean {
+    return this.gameConfig().disableNavMesh ?? true;
   }
 
   radiusPortSpawn(): number {
@@ -38,7 +37,8 @@ export class TestConfig extends DefaultConfig {
     this._defaultNukeSpeed = speed;
   }
 
-  defaultNukeSpeed(): number {
+  // Flat speed for all nuke types so test tick counts stay predictable.
+  nukeSpeed(_: UnitType): number {
     return this._defaultNukeSpeed;
   }
 
@@ -46,34 +46,40 @@ export class TestConfig extends DefaultConfig {
     return 20;
   }
 
+  deletionMarkDuration(): number {
+    return 5;
+  }
+
   defaultSamRange(): number {
     return 20;
   }
 
+  samRange(level: number): number {
+    return 20;
+  }
+
+  setSpawnImmunityDuration(duration: Tick) {
+    this._spawnImmunityDuration = duration;
+  }
+
   spawnImmunityDuration(): Tick {
-    return 0;
+    return this._spawnImmunityDuration;
   }
 
-  attackLogic(
-    gm: Game,
-    attackTroops: number,
-    attacker: Player,
-    defender: Player | TerraNullius,
-    tileToConquer: TileRef,
-  ): {
-    attackerTroopLoss: number;
-    defenderTroopLoss: number;
-    tilesPerTickUsed: number;
-  } {
-    return { attackerTroopLoss: 1, defenderTroopLoss: 1, tilesPerTickUsed: 1 };
+  setNationSpawnImmunityDuration(duration: Tick) {
+    this._nationSpawnImmunityDuration = duration;
   }
 
-  attackTilesPerTick(
-    attackTroops: number,
-    attacker: Player,
-    defender: Player | TerraNullius,
-    numAdjacentTilesWithEnemy: number,
-  ): number {
-    return 1;
+  nationSpawnImmunityDuration(): Tick {
+    return this._nationSpawnImmunityDuration;
+  }
+
+  attackLogic(_input: AttackLogicInput): AttackLogicResult {
+    return { attackerTroopLoss: 1, defenderTroopLoss: 1, tickFraction: 1 };
+  }
+}
+export class UseRealAttackLogic extends TestConfig {
+  attackLogic(input: AttackLogicInput): AttackLogicResult {
+    return Config.prototype.attackLogic.call(this, input);
   }
 }

@@ -1,3 +1,7 @@
+import { MirvExecution } from "../src/core/execution/MIRVExecution";
+import { NukeExecution } from "../src/core/execution/NukeExecution";
+import { SpawnExecution } from "../src/core/execution/SpawnExecution";
+import { UpgradeStructureExecution } from "../src/core/execution/UpgradeStructureExecution";
 import {
   Game,
   Player,
@@ -5,13 +9,12 @@ import {
   PlayerType,
   UnitType,
 } from "../src/core/game/Game";
-import { constructionExecution, executeTicks } from "./util/utils";
-import { NukeExecution } from "../src/core/execution/NukeExecution";
-import { SpawnExecution } from "../src/core/execution/SpawnExecution";
 import { TileRef } from "../src/core/game/GameMap";
-import { UpgradeStructureExecution } from "../src/core/execution/UpgradeStructureExecution";
+import { GameID } from "../src/core/Schemas";
 import { setup } from "./util/Setup";
+import { constructionExecution, executeTicks } from "./util/utils";
 
+const gameID: GameID = "game_id";
 let game: Game;
 let attacker: Player;
 
@@ -41,12 +44,12 @@ describe("MissileSilo", () => {
     game.addPlayer(attacker_info);
 
     game.addExecution(
-      new SpawnExecution(game.player(attacker_info.id).info(), game.ref(1, 1)),
+      new SpawnExecution(
+        gameID,
+        game.player(attacker_info.id).info(),
+        game.ref(1, 1),
+      ),
     );
-
-    while (game.inSpawnPhase()) {
-      game.executeNextTick();
-    }
 
     attacker = game.player("attacker_id");
 
@@ -74,7 +77,7 @@ describe("MissileSilo", () => {
 
   test("missilesilo should cooldown as long as configured", async () => {
     expect(attacker.units(UnitType.MissileSilo)[0].isInCooldown()).toBeFalsy();
-    // send the nuke far enough away so it doesnt destroy the silo
+    // send the nuke far enough away so it doesn't destroy the silo
     attackerBuildsNuke(null, game.ref(50, 50));
     expect(attacker.units(UnitType.AtomBomb)).toHaveLength(1);
 
@@ -90,8 +93,34 @@ describe("MissileSilo", () => {
     expect(attacker.units(UnitType.MissileSilo)[0].isInCooldown()).toBeFalsy();
   });
 
+  test("missilesilo should cooldown after launching MIRV", async () => {
+    // MIRVs can only target player-owned tiles
+    const target_info = new PlayerInfo(
+      "target_id",
+      PlayerType.Human,
+      null,
+      "target_id",
+    );
+    game.addPlayer(target_info);
+    const target = game.player("target_id");
+    target.conquer(game.ref(50, 50));
+
+    expect(attacker.units(UnitType.MissileSilo)[0].isInCooldown()).toBeFalsy();
+
+    game.addExecution(new MirvExecution(attacker, game.ref(50, 50)));
+    game.executeNextTick();
+    game.executeNextTick();
+
+    expect(attacker.units(UnitType.MIRV)).toHaveLength(1);
+    expect(attacker.units(UnitType.MissileSilo)[0].isInCooldown()).toBeTruthy();
+
+    // the silo is on cooldown, so it cannot launch another nuke
+    attackerBuildsNuke(null, game.ref(7, 7));
+    expect(attacker.units(UnitType.AtomBomb)).toHaveLength(0);
+  });
+
   test("missilesilo should have increased level after upgrade", async () => {
-    expect(attacker.units(UnitType.MissileSilo)[0].level()).toBe(1);
+    expect(attacker.units(UnitType.MissileSilo)[0].level()).toEqual(1);
 
     const upgradeStructureExecution = new UpgradeStructureExecution(
       attacker,
@@ -100,6 +129,6 @@ describe("MissileSilo", () => {
     game.addExecution(upgradeStructureExecution);
     executeTicks(game, 2);
 
-    expect(attacker.units(UnitType.MissileSilo)[0].level()).toBe(2);
+    expect(attacker.units(UnitType.MissileSilo)[0].level()).toEqual(2);
   });
 });

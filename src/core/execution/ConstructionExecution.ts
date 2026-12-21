@@ -1,12 +1,14 @@
-import {
-  Execution,
-  Game,
-  Gold,
-  Player,
-  Tick,
-  Unit,
-  UnitType,
-} from "../game/Game";
+import { z } from "zod";
+import { Execution, Game, Player, Tick, Unit, UnitType } from "../game/Game";
+import { TileRef } from "../game/GameMap";
+import { UnitTypeSchema } from "../snapshot/CommonSchemas";
+import { execSnapshotType } from "../snapshot/ExecutionSnapshot";
+import type {
+  ExecRecord,
+  SnapshotReader,
+  SnapshotWriter,
+} from "../snapshot/SnapshotContext";
+import { zInt, zPlayerRef, zRef } from "../snapshot/SnapshotType";
 import { CityExecution } from "./CityExecution";
 import { DefensePostExecution } from "./DefensePostExecution";
 import { FactoryExecution } from "./FactoryExecution";
@@ -15,22 +17,21 @@ import { MissileSiloExecution } from "./MissileSiloExecution";
 import { NukeExecution } from "./NukeExecution";
 import { PortExecution } from "./PortExecution";
 import { SAMLauncherExecution } from "./SAMLauncherExecution";
-import { TileRef } from "../game/GameMap";
 import { WarshipExecution } from "./WarshipExecution";
 
 export class ConstructionExecution implements Execution {
-  private construction: Unit | null = null;
-  private active = true;
-  private mg: Game | undefined;
+  private structure: Unit | null = null;
+  private active: boolean = true;
+  private mg: Game;
 
-  private ticksUntilComplete: Tick | undefined;
-
-  private cost: Gold | undefined;
+  private ticksUntilComplete: Tick;
 
   constructor(
     private player: Player,
-    private readonly constructionType: UnitType,
-    private readonly tile: TileRef,
+    private constructionType: UnitType,
+    private tile: TileRef,
+    private rocketDirectionUp?: boolean,
+    private amount?: number,
   ) {}
 
   init(mg: Game, ticks: number): void {
@@ -52,65 +53,84 @@ export class ConstructionExecution implements Execution {
   }
 
   tick(ticks: number): void {
-    if (this.construction === null) {
-      if (this.mg === undefined) throw new Error("Not initialized");
+    if (this.structure === null) {
       const info = this.mg.unitInfo(this.constructionType);
-      if (info.constructionDuration === undefined) {
+      // For non-structure units (nukes/warship), charge once and delegate to specialized executions.
+      const isStructure = this.isStructure(this.constructionType);
+      if (!isStructure) {
+        // Defer validation and gold deduction to the specific execution
         this.completeConstruction();
         this.active = false;
         return;
       }
+
+      // Structures: build real unit and mark under construction
       const spawnTile = this.player.canBuild(this.constructionType, this.tile);
       if (spawnTile === false) {
         console.warn(`cannot build ${this.constructionType}`);
         this.active = false;
         return;
       }
-      this.construction = this.player.buildUnit(
-        UnitType.Construction,
+      this.structure = this.player.buildUnit(
+        this.constructionType,
         spawnTile,
         {},
       );
-      this.cost = this.mg.unitInfo(this.constructionType).cost(this.player);
-      this.player.removeGold(this.cost);
-      this.construction.setConstructionType(this.constructionType);
-      this.ticksUntilComplete = info.constructionDuration;
-      return;
-    }
-
-    if (!this.construction.isActive()) {
-      this.active = false;
-      return;
-    }
-
-    if (this.player !== this.construction.owner()) {
-      this.player = this.construction.owner();
-    }
-
-    if (this.ticksUntilComplete === 0) {
-      this.player = this.construction.owner();
-      this.construction.delete(false);
-      // refund the cost so player has the gold to build the unit
-      if (this.cost === undefined) throw new Error("Not initialized");
-      this.player.addGold(this.cost);
+      const duration = info.constructionDuration ?? 0;
+      if (duration > 0) {
+        this.structure.setUnderConstruction(true);
+        this.ticksUntilComplete = duration;
+        return;
+      }
+      // No construction time
       this.completeConstruction();
       this.active = false;
       return;
     }
-    if (this.ticksUntilComplete === undefined) throw new Error("Not initialized");
+
+    if (!this.structure.isActive()) {
+      this.active = false;
+      return;
+    }
+
+    if (this.player !== this.structure.owner()) {
+      this.player = this.structure.owner();
+    }
+
+    if (this.ticksUntilComplete === 0) {
+      this.player = this.structure.owner();
+      this.completeConstruction();
+      this.active = false;
+      return;
+    }
     this.ticksUntilComplete--;
   }
 
   private completeConstruction() {
-    if (this.mg === undefined) throw new Error("Not initialized");
-    const { player } = this;
+    if (this.structure) {
+      this.structure.setUnderConstruction(false);
+    }
+    const player = this.player;
     switch (this.constructionType) {
       case UnitType.AtomBomb:
-      case UnitType.HydrogenBomb:
-        this.mg.addExecution(
-          new NukeExecution(this.constructionType, player, this.tile),
-        );
+      case UnitType.HydrogenBomb: {
+        const count = this.amount ?? 1;
+        for (let i = 0; i < count; i++) {
+          // NukeExecution staggers same-tick launches per silo itself.
+          this.mg.addExecution(
+            new NukeExecution(
+              this.constructionType,
+              player,
+              this.tile,
+              null,
+              -1,
+              0,
+              this.rocketDirectionUp,
+            ),
+          );
+        }
         break;
+      }
       case UnitType.MIRV:
         this.mg.addExecution(new MirvExecution(player, this.tile));
         break;
@@ -120,28 +140,44 @@ export class ConstructionExecution implements Execution {
         );
         break;
       case UnitType.Port:
-        this.mg.addExecution(new PortExecution(player, this.tile));
+        this.mg.addExecution(new PortExecution(this.structure!));
         break;
       case UnitType.MissileSilo:
-        this.mg.addExecution(new MissileSiloExecution(player, this.tile));
+        this.mg.addExecution(new MissileSiloExecution(this.structure!));
         break;
       case UnitType.DefensePost:
-        this.mg.addExecution(new DefensePostExecution(player, this.tile));
+        this.mg.addExecution(new DefensePostExecution(this.structure!));
         break;
       case UnitType.SAMLauncher:
-        this.mg.addExecution(new SAMLauncherExecution(player, this.tile));
+        this.mg.addExecution(
+          new SAMLauncherExecution(player, null, this.structure!),
+        );
         break;
       case UnitType.City:
-        this.mg.addExecution(new CityExecution(player, this.tile));
+        this.mg.addExecution(new CityExecution(this.structure!));
         break;
       case UnitType.Factory:
-        this.mg.addExecution(new FactoryExecution(player, this.tile));
+        this.mg.addExecution(new FactoryExecution(this.structure!));
         break;
       default:
         console.warn(
           `unit type ${this.constructionType} cannot be constructed`,
         );
         break;
+    }
+  }
+
+  private isStructure(type: UnitType): boolean {
+    switch (type) {
+      case UnitType.Port:
+      case UnitType.MissileSilo:
+      case UnitType.DefensePost:
+      case UnitType.SAMLauncher:
+      case UnitType.City:
+      case UnitType.Factory:
+        return true;
+      default:
+        return false;
     }
   }
 
@@ -152,4 +188,52 @@ export class ConstructionExecution implements Execution {
   activeDuringSpawnPhase(): boolean {
     return false;
   }
+
+  snapshot(w: SnapshotWriter): ExecRecord {
+    return ConstructionExecutionSnapshot.write({
+      active: this.active,
+      initialized: this.mg !== undefined,
+      player: w.player(this.player),
+      constructionType: this.constructionType,
+      tile: this.tile,
+      rocketDirectionUp: this.rocketDirectionUp,
+      amount: this.amount,
+      structure: w.unitOrNull(this.structure),
+      ticksUntilComplete: this.ticksUntilComplete,
+    });
+  }
+
+  restoreSnapshot(s: ConstructionState, r: SnapshotReader): void {
+    this.active = s.active;
+    if (s.initialized) this.mg = r.game;
+    this.player = r.player(s.player);
+    this.constructionType = s.constructionType;
+    this.tile = s.tile;
+    this.rocketDirectionUp = s.rocketDirectionUp;
+    this.amount = s.amount;
+    this.structure = r.unitOrNull(s.structure);
+    this.ticksUntilComplete = s.ticksUntilComplete as Tick;
+  }
 }
+
+const ConstructionStateSchema = z.object({
+  active: z.boolean(),
+  initialized: z.boolean(),
+  player: zPlayerRef(),
+  constructionType: UnitTypeSchema,
+  // Validated in init, so a pending execution may hold any number.
+  tile: zInt(),
+  rocketDirectionUp: z.boolean().optional(),
+  amount: zInt().optional(),
+  structure: zRef().nullable(),
+  // Unset until a structure with a build time is placed.
+  ticksUntilComplete: zInt().optional(),
+});
+type ConstructionState = z.infer<typeof ConstructionStateSchema>;
+
+export const ConstructionExecutionSnapshot = execSnapshotType({
+  name: "Construction",
+  version: 1,
+  schema: ConstructionStateSchema,
+  cls: () => ConstructionExecution,
+});

@@ -1,13 +1,16 @@
 import { GameMapType } from "./Game";
 import { MapManifest } from "./TerrainMapLoader";
 
-export type GameMapLoader = {
+export interface GameMapLoader {
   getMapData(map: GameMapType): MapData;
-};
+}
 
-export type MapData = {
+export interface MapData {
   mapBin: () => Promise<Uint8Array>;
-  miniMapBin: () => Promise<Uint8Array>;
+  map4xBin: () => Promise<Uint8Array>;
+  map16xBin: () => Promise<Uint8Array>;
   manifest: () => Promise<MapManifest>;
-  webpPath: () => Promise<string>;
-};
+  webpPath: string;
+  /** Load a map layer PNG by layer id. Returns an ImageBitmap. */
+  layerPng: (layerId: string) => Promise<ImageBitmap>;
+}

@@ -1,4 +1,12 @@
+import { z } from "zod";
 import { Execution, Game, Player, PlayerID } from "../../game/Game";
+import { execSnapshotType } from "../../snapshot/ExecutionSnapshot";
+import type {
+  ExecRecord,
+  SnapshotReader,
+  SnapshotWriter,
+} from "../../snapshot/SnapshotContext";
+import { zPlayerRef } from "../../snapshot/SnapshotType";
 
 export class BreakAllianceExecution implements Execution {
   private active = true;
@@ -6,8 +14,8 @@ export class BreakAllianceExecution implements Execution {
   private mg: Game | null = null;
 
   constructor(
-    private readonly requestor: Player,
-    private readonly recipientID: PlayerID,
+    private requestor: Player,
+    private recipientID: PlayerID,
   ) {}
 
   init(mg: Game, ticks: number): void {
@@ -35,11 +43,16 @@ export class BreakAllianceExecution implements Execution {
       console.warn("cant break alliance, not allied");
     } else {
       this.requestor.breakAlliance(alliance);
-      this.recipient.updateRelation(this.requestor, -200);
-      for (const player of this.mg.players()) {
-        if (player !== this.requestor && !player.isOnSameTeam(this.requestor)) {
-          player.updateRelation(this.requestor, -40);
-        }
+      this.recipient.updateRelation(this.requestor, -100);
+
+      const neighbors = this.requestor
+        .nearby()
+        .filter(
+          (n): n is Player => n.isPlayer() && !n.isOnSameTeam(this.recipient!),
+        );
+
+      for (const neighbor of neighbors) {
+        neighbor.updateRelation(this.requestor, -40);
       }
     }
     this.active = false;
@@ -52,4 +65,38 @@ export class BreakAllianceExecution implements Execution {
   activeDuringSpawnPhase(): boolean {
     return false;
   }
+
+  snapshot(w: SnapshotWriter): ExecRecord {
+    return BreakAllianceExecutionSnapshot.write({
+      active: this.active,
+      recipient: w.playerOrNull(this.recipient),
+      initialized: this.mg !== null,
+      requestor: w.player(this.requestor),
+      recipientID: this.recipientID,
+    });
+  }
+
+  restoreSnapshot(s: BreakAllianceState, r: SnapshotReader): void {
+    this.active = s.active;
+    this.recipient = r.playerOrNull(s.recipient);
+    this.mg = s.initialized ? r.game : null;
+    this.requestor = r.player(s.requestor);
+    this.recipientID = s.recipientID;
+  }
 }
+
+const BreakAllianceStateSchema = z.object({
+  active: z.boolean(),
+  recipient: zPlayerRef().nullable(),
+  initialized: z.boolean(),
+  requestor: zPlayerRef(),
+  recipientID: z.string(),
+});
+type BreakAllianceState = z.infer<typeof BreakAllianceStateSchema>;
+
+export const BreakAllianceExecutionSnapshot = execSnapshotType({
+  name: "BreakAlliance",
+  version: 1,
+  schema: BreakAllianceStateSchema,
+  cls: () => BreakAllianceExecution,
+});

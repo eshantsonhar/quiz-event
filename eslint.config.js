@@ -1,12 +1,9 @@
-import eslintConfigPrettier from "eslint-config-prettier/flat";
-import eslintPluginLocal from "./eslint-plugin-local/plugin.js";
-import { fileURLToPath } from "node:url";
-import globals from "globals";
 import { includeIgnoreFile } from "@eslint/compat";
-import jest from "eslint-plugin-jest";
-import path from "node:path";
 import pluginJs from "@eslint/js";
-import stylistic from "@stylistic/eslint-plugin";
+import eslintConfigPrettier from "eslint-config-prettier/flat";
+import globals from "globals";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import tseslint from "typescript-eslint";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -16,7 +13,13 @@ const gitignorePath = path.resolve(__dirname, ".gitignore");
 /** @type {import('eslint').Linter.Config[]} */
 export default [
   includeIgnoreFile(gitignorePath),
-  { ignores: ["src/server/gatekeeper/**"] },
+  {
+    ignores: [
+      "src/server/gatekeeper/**",
+      "tests/pathfinding/playground/**",
+      ".claude/**",
+    ],
+  },
   { files: ["**/*.{js,mjs,cjs,ts}"] },
   { languageOptions: { globals: { ...globals.browser, ...globals.node } } },
   pluginJs.configs.recommended,
@@ -28,13 +31,9 @@ export default [
         projectService: {
           allowDefaultProject: [
             "__mocks__/fileMock.js",
-            "eslint-plugin-local/plugin.js",
-            "eslint-plugin-local/rules/no-z-array.js",
             "eslint.config.js",
-            "jest.config.ts",
-            "postcss.config.js",
-            "tailwind.config.js",
-            "webpack.config.js",
+            "scripts/sync-assets.mjs",
+            "tests/matchmaking/*.mjs",
           ],
         },
         tsconfigRootDir: import.meta.dirname,
@@ -44,142 +43,68 @@ export default [
   {
     rules: {
       // Disable rules that would fail. The failures should be fixed, and the entries here removed.
-      "@typescript-eslint/no-unused-expressions": "off", // https://github.com/openfrontio/OpenFrontIO/issues/1790
-      "no-case-declarations": "off", // https://github.com/openfrontio/OpenFrontIO/issues/1791
+      "@typescript-eslint/no-explicit-any": "off",
+      "no-unused-vars": "off",
     },
   },
   {
-    plugins: {
-      "@stylistic": stylistic,
-    },
+    // The simulation must be bit-identical on every client. Math.exp & co.
+    // are only "implementation approximated" by the spec; use DetMath.
+    files: ["src/core/**/*.ts"],
+    ignores: ["src/core/DetMath.ts"],
     rules: {
-      // Enable rules
-      "@stylistic/quotes": ["error", "double", { avoidEscape: true }],
-      "@stylistic/indent": ["error", 2],
-      "@stylistic/semi": "error",
-      "@stylistic/space-infix-ops": "error",
-      "@stylistic/type-annotation-spacing": [
+      "no-restricted-properties": [
+        "error",
+        ...[
+          "exp",
+          "expm1",
+          "log",
+          "log1p",
+          "log2",
+          "log10",
+          "pow",
+          "sin",
+          "cos",
+          "tan",
+          "asin",
+          "acos",
+          "atan",
+          "atan2",
+          "sinh",
+          "cosh",
+          "tanh",
+          "cbrt",
+          "hypot",
+        ].map((property) => ({
+          object: "Math",
+          property,
+          message: `Math.${property} differs between JS engines; use src/core/DetMath.ts to keep the simulation deterministic.`,
+        })),
+      ],
+      "no-restricted-syntax": [
         "error",
         {
-          after: true,
-          before: true,
-          overrides: {
-            colon: {
-              before: false,
-            },
-          },
+          selector:
+            "BinaryExpression[operator='**']:not([right.type='Literal'][right.value=2])",
+          message:
+            "`**` with a non-2 exponent differs between JS engines; use src/core/DetMath.ts to keep the simulation deterministic.",
         },
       ],
-      "@stylistic/eol-last": "error",
-      "@typescript-eslint/consistent-type-definitions": [
+    },
+  },
+  {
+    rules: {
+      // Enable rules
+      "@typescript-eslint/prefer-nullish-coalescing": "error",
+      eqeqeq: "error",
+      "no-case-declarations": "error",
+      "@typescript-eslint/no-unused-vars": [
         "error",
-        "type",
+        {
+          args: "none",
+          caughtErrors: "none",
+        },
       ],
-      "@typescript-eslint/no-duplicate-enum-values": "error",
-      "@typescript-eslint/no-explicit-any": "off",
-      "@typescript-eslint/no-inferrable-types": "error",
-      "@typescript-eslint/no-mixed-enums": "error",
-      "@typescript-eslint/no-non-null-assertion": "error",
-      "@typescript-eslint/no-require-imports": "error",
-      "@typescript-eslint/no-unnecessary-type-assertion": "error",
-      "@typescript-eslint/prefer-as-const": "error",
-      "@typescript-eslint/prefer-function-type": "error",
-      "@typescript-eslint/prefer-includes": "error",
-      "@typescript-eslint/prefer-literal-enum-member": "error",
-      "@typescript-eslint/prefer-nullish-coalescing": "off",
-      "@typescript-eslint/prefer-readonly": "error",
-      "eqeqeq": "error",
-      "indent": "off", // @stylistic/indent
-      "sort-keys": "error",
-      "@typescript-eslint/no-unsafe-argument": "error",
-      "@typescript-eslint/no-unsafe-assignment": "error",
-      "@typescript-eslint/no-unsafe-member-access": "off",
-      // "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_" }], // TODO: Enable this rule, https://github.com/openfrontio/OpenFrontIO/issues/1784
-      "@typescript-eslint/no-unused-vars": "off",
-      "@typescript-eslint/prefer-for-of": "error",
-      "array-bracket-newline": ["error", "consistent"],
-      "array-bracket-spacing": ["error", "never"],
-      "array-element-newline": ["error", "consistent"],
-      "arrow-parens": ["error", "always"],
-      "comma-dangle": ["error", "always-multiline"],
-      "comma-spacing": ["error", { before: false, after: true }],
-      "func-call-spacing": ["error", "never"],
-      "function-call-argument-newline": ["error", "consistent"],
-      "max-depth": ["error", { max: 5 }],
-      "max-len": ["error", { code: 120 }],
-      "max-lines": ["error", { max: 650, skipBlankLines: true, skipComments: true }],
-      "max-lines-per-function": ["error", { max: 561 }],
-      "no-loss-of-precision": "error",
-      "no-multi-spaces": "error",
-      "no-multiple-empty-lines": ["error", { max: 1, maxEOF: 0 }],
-      "no-trailing-spaces": "error",
-      "object-curly-newline": ["error", { multiline: true, consistent: true }],
-      "object-curly-spacing": ["error", "always"],
-      "object-property-newline": ["error", { allowAllPropertiesOnSameLine: true }],
-      "object-shorthand": ["error", "always"],
-      "no-undef": "error",
-      "no-unused-vars": "off", // @typescript-eslint/no-unused-vars
-      "prefer-destructuring": ["error", {
-        array: false,
-        object: true,
-      }],
-      "quote-props": ["error", "consistent-as-needed"],
-      "sort-imports": "off",
-      "space-before-blocks": ["error", "always"],
-      "space-before-function-paren": ["error", {
-        anonymous: "always",
-        named: "never",
-        asyncArrow: "always",
-      }],
-      "space-infix-ops": "off",
-    },
-  },
-  {
-    files: [
-      "**/*.config.{js,ts,jsx,tsx}",
-      "**/*.test.{js,ts,jsx,tsx}",
-      "tests/**/*.{js,ts,jsx,tsx}",
-      "eslint-plugin-local/**/*.{js,ts,jsx,tsx}",
-    ],
-    rules: {
-      // Disabled rules for tests, configs
-      "@typescript-eslint/no-explicit-any": "off",
-      "@typescript-eslint/no-non-null-assertion": "off",
-      "@typescript-eslint/no-unsafe-argument": "off",
-      "@typescript-eslint/no-unsafe-assignment": "off",
-      "@typescript-eslint/no-unsafe-member-access": "off",
-      "max-len": "off",
-      "sort-keys": "off",
-    },
-  },
-  {
-    languageOptions: {
-      globals: {
-        ...globals.jest,
-      },
-    },
-    files: [
-      "**/*.test.{js,ts,jsx,tsx}",
-      "tests/**/*.{js,ts,jsx,tsx}",
-    ],
-    plugins: ["jest"],
-    ...jest.configs["flat/style"],
-  },
-  {
-    files: [
-      "src/client/**/*.{js,ts,jsx,tsx}",
-    ],
-    rules: {
-      // Disabled rules for frontend
-      "sort-keys": "off",
-    },
-  },
-  {
-    plugins: {
-      local: eslintPluginLocal,
-    },
-    rules: {
-      "local/no-z-array": "error",
     },
   },
 ];

@@ -1,30 +1,37 @@
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+import { Config } from "../../src/core/configuration/Config";
 import {
   Difficulty,
   Game,
+  GameMapSize,
   GameMapType,
   GameMode,
   GameType,
+  Nation,
   PlayerInfo,
   PlayerType,
 } from "../../src/core/game/Game";
+import { createGame } from "../../src/core/game/GameImpl";
 import {
-  MapManifestSchema,
   genTerrainFromBin,
+  MapManifest,
 } from "../../src/core/game/TerrainMapLoader";
+import { UserSettings } from "../../src/core/game/UserSettings";
 import { GameConfig } from "../../src/core/Schemas";
 import { TestConfig } from "./TestConfig";
-import { TestServerConfig } from "./TestServerConfig";
-import { UserSettings } from "../../src/core/game/UserSettings";
-import { createGame } from "../../src/core/game/GameImpl";
-import fs from "fs";
-import path from "path";
-import { z } from "zod";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export async function setup(
   mapName: string,
   _gameConfig: Partial<GameConfig> = {},
   humans: PlayerInfo[] = [],
   currentDir: string = __dirname,
+  ConfigClass: typeof Config = TestConfig,
+  autoEndSpawnPhase: boolean = true,
+  nations: Nation[] = [],
 ): Promise<Game> {
   // Suppress console.debug for tests.
   console.debug = () => {};
@@ -36,7 +43,7 @@ export async function setup(
   );
   const miniMapBinPath = path.join(
     currentDir,
-    `../testdata/maps/${mapName}/mini_map.bin`,
+    `../testdata/maps/${mapName}/map4x.bin`,
   );
   const manifestPath = path.join(
     currentDir,
@@ -45,45 +52,34 @@ export async function setup(
 
   const mapBinBuffer = fs.readFileSync(mapBinPath);
   const miniMapBinBuffer = fs.readFileSync(miniMapBinPath);
-  const str = fs.readFileSync(manifestPath, "utf8");
-  const raw = JSON.parse(str);
-  const parsed = MapManifestSchema.safeParse(raw);
-  if (!parsed.success) {
-    const error = z.prettifyError(parsed.error);
-    throw new Error(`Error parsing ${manifestPath}: ${error}`);
-  }
-  const manifest = parsed.data;
+  const manifest = JSON.parse(
+    fs.readFileSync(manifestPath, "utf8"),
+  ) satisfies MapManifest;
 
   const gameMap = await genTerrainFromBin(manifest.map, mapBinBuffer);
-  const miniGameMap = await genTerrainFromBin(
-    manifest.mini_map,
-    miniMapBinBuffer,
-  );
+  const miniGameMap = await genTerrainFromBin(manifest.map4x, miniMapBinBuffer);
 
-  // Configure the game
-  const serverConfig = new TestServerConfig();
   const gameConfig: GameConfig = {
-    bots: 0,
-    difficulty: Difficulty.Medium,
-    disableNPCs: false,
-    donateGold: false,
-    donateTroops: false,
     gameMap: GameMapType.Asia,
+    gameMapSize: GameMapSize.Normal,
     gameMode: GameMode.FFA,
     gameType: GameType.Singleplayer,
+    difficulty: Difficulty.Medium,
+    nations: "default",
+    donateGold: false,
+    donateTroops: false,
+    bots: 0,
     infiniteGold: false,
     infiniteTroops: false,
     instantBuild: false,
+    randomSpawn: false,
     ..._gameConfig,
   };
-  const config = new TestConfig(
-    serverConfig,
-    gameConfig,
-    new UserSettings(),
-    false,
-  );
+  const config = new ConfigClass(gameConfig, new UserSettings(), false);
 
-  return createGame(humans, [], gameMap, miniGameMap, config);
+  const game = createGame(humans, nations, gameMap, miniGameMap, config);
+  if (autoEndSpawnPhase) game.endSpawnPhase();
+  return game;
 }
 
 export function playerInfo(name: string, type: PlayerType): PlayerInfo {

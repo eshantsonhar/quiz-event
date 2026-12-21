@@ -1,3 +1,6 @@
+import { DefensePostExecution } from "../src/core/execution/DefensePostExecution";
+import { ShellExecution } from "../src/core/execution/ShellExecution";
+import { WarshipExecution } from "../src/core/execution/WarshipExecution";
 import {
   Game,
   Player,
@@ -5,9 +8,6 @@ import {
   PlayerType,
   UnitType,
 } from "../src/core/game/Game";
-import { DefensePostExecution } from "../src/core/execution/DefensePostExecution";
-import { ShellExecution } from "../src/core/execution/ShellExecution";
-import { WarshipExecution } from "../src/core/execution/WarshipExecution";
 import { setup } from "./util/Setup";
 
 const coastX = 7;
@@ -19,19 +19,12 @@ describe("Shell Random Damage", () => {
   beforeEach(async () => {
     game = await setup(
       "half_land_half_ocean",
-      {
-        infiniteGold: true,
-        instantBuild: true,
-      },
+      { infiniteGold: true, instantBuild: true },
       [
         new PlayerInfo("attacker", PlayerType.Human, null, "player_1_id"),
         new PlayerInfo("defender", PlayerType.Human, null, "player_2_id"),
       ],
     );
-
-    while (game.inSpawnPhase()) {
-      game.executeNextTick();
-    }
 
     player1 = game.player("player_1_id");
     player2 = game.player("player_2_id");
@@ -85,7 +78,6 @@ describe("Shell Random Damage", () => {
       expect(damage).toBeLessThanOrEqual(maxExpectedDamage);
     });
 
-    const uniqueDamages = new Set(damages);
     expect(damages.length).toBeGreaterThan(0);
   });
 
@@ -146,7 +138,13 @@ describe("Shell Random Damage", () => {
   });
 
   test("Defense post shell attacks have random damage", () => {
-    const defensePost = new DefensePostExecution(player1, game.ref(coastX, 5));
+    player1.conquer(game.ref(coastX, 5));
+    const spawn = player1.canBuild(UnitType.DefensePost, game.ref(coastX, 5));
+    if (spawn === false) {
+      throw new Error("Unable to build defense post for test");
+    }
+    const defensePostUnit = player1.buildUnit(UnitType.DefensePost, spawn, {});
+    const defensePost = new DefensePostExecution(defensePostUnit);
 
     const target = player2.buildUnit(
       UnitType.Warship,
@@ -231,16 +229,6 @@ describe("Shell Random Damage", () => {
 
     expect(damages.length).toBeGreaterThan(0);
 
-    const baseDamage = game.config().unitInfo(UnitType.Shell).damage ?? 250;
-    const expectedDamages = [
-      Math.round((baseDamage / 250) * 200),
-      Math.round((baseDamage / 250) * 225),
-      Math.round((baseDamage / 250) * 250),
-      Math.round((baseDamage / 250) * 275),
-      Math.round((baseDamage / 250) * 300),
-      Math.round((baseDamage / 250) * 325),
-    ];
-
     const uniqueDamages = new Set(damages);
     expect(uniqueDamages.size).toBeGreaterThan(0);
 
@@ -265,7 +253,6 @@ describe("Shell Random Damage", () => {
     );
     const initialHealth = target.health();
 
-    const seed = 12345;
     const shell1 = new ShellExecution(
       game.ref(coastX, 10),
       player1,

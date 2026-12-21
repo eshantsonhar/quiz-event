@@ -90,7 +90,7 @@ describe("Unit Grid range tests", () => {
           range,
           units, // remove readonly
         );
-        expect(result).toHaveLength(expectedResult);
+        expect(result.length).toBe(expectedResult);
       },
     );
 

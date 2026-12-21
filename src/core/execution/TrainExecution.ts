@@ -1,3 +1,4 @@
+import { z } from "zod";
 import {
   Execution,
   Game,
@@ -6,34 +7,49 @@ import {
   Unit,
   UnitType,
 } from "../game/Game";
-import { OrientedRailroad, getOrientedRailroad } from "../game/Railroad";
-import { RailNetwork } from "../game/RailNetwork";
 import { TileRef } from "../game/GameMap";
+import { MotionPlanRecord } from "../game/MotionPlans";
+import { RailNetwork } from "../game/RailNetwork";
+import { getOrientedRailroad, OrientedRailroad } from "../game/Railroad";
 import { TrainStation } from "../game/TrainStation";
+import { execSnapshotType } from "../snapshot/ExecutionSnapshot";
+import type {
+  ExecRecord,
+  SnapshotReader,
+  SnapshotWriter,
+} from "../snapshot/SnapshotContext";
+import { zInt, zPlayerRef, zRef, zTiles } from "../snapshot/SnapshotType";
 
 export class TrainExecution implements Execution {
   private active = true;
   private mg: Game | null = null;
-  private train: Unit | null = null;
-  private readonly cars: Unit[] = [];
-  private hasCargo = false;
-  private currentTile = 0;
-  private readonly spacing = 2;
-  private readonly usedTiles: TileRef[] = []; // used for cars behind
+  private train: Unit | null = null; // primary unit
+  private cars: Unit[] = []; // stored back to front
+  private hasCargo: boolean = false;
+  private currentTile: number = 0;
+  private spacing = 2;
+  private usedTiles: TileRef[] = []; // used for cars behind
   private stations: TrainStation[] = [];
   private currentRailroad: OrientedRailroad | null = null;
-  private readonly speed = 2;
+  private speed: number = 2;
+  private _tradeStopsVisited: number = 0;
+  private pathTiles: TileRef[] = [];
+  private pathIndex: number = 0;
 
   constructor(
-    private readonly railNetwork: RailNetwork,
-    private readonly player: Player,
-    private readonly source: TrainStation,
-    private readonly destination: TrainStation,
-    private readonly numCars: number,
+    private railNetwork: RailNetwork,
+    private player: Player,
+    private source: TrainStation,
+    private destination: TrainStation,
+    private numCars: number,
   ) {}
 
   public owner(): Player {
     return this.player;
+  }
+
+  public tradeStopsVisited(): number {
+    return this._tradeStopsVisited;
   }
 
   init(mg: Game, ticks: number): void {
@@ -58,17 +74,50 @@ export class TrainExecution implements Execution {
 
     const spawn = this.player.canBuild(UnitType.Train, this.stations[0].tile());
     if (spawn === false) {
-      console.warn("cannot build train");
+      console.warn(`cannot build train`);
       this.active = false;
       return;
     }
     this.train = this.createTrainUnits(spawn);
+
+    const carUnitIds = this.cars.map((c) => c.id());
+    const pathTiles: TileRef[] = [];
+    for (let i = 0; i + 1 < this.stations.length; i++) {
+      const segment = getOrientedRailroad(
+        this.stations[i],
+        this.stations[i + 1],
+      );
+      if (!segment) {
+        this.active = false;
+        return;
+      }
+      pathTiles.push(...segment.getTiles());
+    }
+    const startTile = this.train.tile();
+    if (pathTiles.length === 0 || pathTiles[0] !== startTile) {
+      pathTiles.unshift(startTile);
+      this.pathIndex = 1;
+    }
+    this.pathTiles = pathTiles;
+
+    const plan: MotionPlanRecord = {
+      kind: "train",
+      engineUnitId: this.train.id(),
+      carUnitIds,
+      planId: 1,
+      startTick: ticks + 1,
+      speed: this.speed,
+      spacing: this.spacing,
+      path: pathTiles,
+    };
+    this.mg.recordMotionPlan(plan);
   }
 
   tick(ticks: number): void {
     if (this.train === null) {
       throw new Error("Not initialized");
     }
+
     if (!this.train.isActive() || !this.activeSourceOrDestination()) {
       this.deleteTrain();
       return;
@@ -113,14 +162,14 @@ export class TrainExecution implements Execution {
     this.cars.push(
       this.player.buildUnit(UnitType.Train, tile, {
         targetUnit: this.destination.unit,
-        trainType: TrainType.Engine,
+        trainType: TrainType.TailEngine,
       }),
     );
     for (let i = 0; i < this.numCars; i++) {
       this.cars.push(
         this.player.buildUnit(UnitType.Train, tile, {
-          loaded: this.hasCargo,
           trainType: TrainType.Carriage,
+          loaded: this.hasCargo,
         }),
       );
     }
@@ -187,16 +236,37 @@ export class TrainExecution implements Execution {
     }
   }
 
-  private nextStation() {
+  private nextStation(): boolean {
     if (this.stations.length > 2) {
+      this.pathIndex += this.currentRailroad?.getTiles().length ?? 0;
       this.stations.shift();
-      const railRoad = getOrientedRailroad(this.stations[0], this.stations[1]);
+      const railRoad =
+        getOrientedRailroad(this.stations[0], this.stations[1]) ??
+        this.resolveSplitRailroad();
       if (railRoad) {
         this.currentRailroad = railRoad;
         return true;
       }
     }
     return false;
+  }
+
+  private resolveSplitRailroad(): OrientedRailroad | null {
+    const [station0, station1] = this.stations;
+    const path = this.railNetwork.findStationsPath(station0, station1);
+    if (!path || path.length <= 2) return null;
+    let cursor = this.pathIndex;
+    for (let i = 0; i < path.length - 1; i++) {
+      const segment = getOrientedRailroad(path[i], path[i + 1]);
+      if (!segment) return null;
+      for (const tile of segment.getTiles()) {
+        if (this.pathTiles[cursor++] !== tile) {
+          return null;
+        }
+      }
+    }
+    this.stations.splice(0, 2, ...path);
+    return getOrientedRailroad(this.stations[0], this.stations[1]);
   }
 
   private canTradeWithDestination() {
@@ -229,6 +299,10 @@ export class TrainExecution implements Execution {
       throw new Error("Not initialized");
     }
     this.stations[1].onTrainStop(this);
+    const stationType = this.stations[1].unit.type();
+    if (stationType === UnitType.City || stationType === UnitType.Port) {
+      this._tradeStopsVisited++;
+    }
     return;
   }
 
@@ -239,4 +313,96 @@ export class TrainExecution implements Execution {
   activeDuringSpawnPhase(): boolean {
     return false;
   }
+
+  snapshot(w: SnapshotWriter): ExecRecord {
+    if (this.railNetwork !== w.game.railNetwork()) {
+      throw new Error("TrainExecution: only the game's rail network is stored");
+    }
+    const rr = this.currentRailroad?.getState() ?? null;
+    return TrainExecutionSnapshot.write({
+      active: this.active,
+      initialized: this.mg !== null,
+      train: w.unitOrNull(this.train),
+      cars: this.cars.map((c) => w.unit(c)),
+      hasCargo: this.hasCargo,
+      currentTile: this.currentTile,
+      spacing: this.spacing,
+      usedTiles: w.tiles(this.usedTiles),
+      stations: this.stations.map((st) => w.station(st)),
+      currentRailroad:
+        rr === null
+          ? null
+          : { railroad: w.railroad(rr.railroad), forward: rr.forward },
+      speed: this.speed,
+      tradeStopsVisited: this._tradeStopsVisited,
+      pathTiles: w.tiles(this.pathTiles),
+      pathIndex: this.pathIndex,
+      player: w.player(this.player),
+      source: w.station(this.source),
+      destination: w.station(this.destination),
+      numCars: this.numCars,
+    });
+  }
+
+  restoreSnapshot(s: TrainExecutionState, r: SnapshotReader): void {
+    this.active = s.active;
+    this.mg = s.initialized ? r.game : null;
+    this.train = r.unitOrNull(s.train);
+    this.cars = s.cars.map((i) => r.unit(i));
+    this.hasCargo = s.hasCargo;
+    this.currentTile = s.currentTile;
+    this.spacing = s.spacing;
+    this.usedTiles = Array.from(s.usedTiles);
+    this.stations = s.stations.map((i) => r.station(i));
+    // Railroads are filled before executions, so the constructor can read
+    // the railroad's tiles (a forward one shares its array, as when live).
+    this.currentRailroad =
+      s.currentRailroad === null
+        ? null
+        : new OrientedRailroad(
+            r.railroad(s.currentRailroad.railroad),
+            s.currentRailroad.forward,
+          );
+    this.speed = s.speed;
+    this._tradeStopsVisited = s.tradeStopsVisited;
+    this.pathTiles = Array.from(s.pathTiles);
+    this.pathIndex = s.pathIndex;
+    this.railNetwork = r.game.railNetwork();
+    this.player = r.player(s.player);
+    this.source = r.station(s.source);
+    this.destination = r.station(s.destination);
+    this.numCars = s.numCars;
+  }
 }
+
+const TrainExecutionStateSchema = z.object({
+  active: z.boolean(),
+  initialized: z.boolean(),
+  train: zRef().nullable(),
+  /** Back to front. */
+  cars: z.array(zRef()),
+  hasCargo: z.boolean(),
+  currentTile: zInt(),
+  spacing: zInt(),
+  usedTiles: zTiles(),
+  stations: z.array(zRef()),
+  currentRailroad: z
+    .object({ railroad: zRef(), forward: z.boolean() })
+    .nullable(),
+  speed: zInt(),
+  tradeStopsVisited: zInt(),
+  pathTiles: zTiles(),
+  pathIndex: zInt(),
+  player: zPlayerRef(),
+  source: zRef(),
+  destination: zRef(),
+  numCars: zInt(),
+});
+type TrainExecutionState = z.infer<typeof TrainExecutionStateSchema>;
+
+export const TrainExecutionSnapshot = execSnapshotType({
+  name: "Train",
+  version: 1,
+  schema: TrainExecutionStateSchema,
+  cls: () => TrainExecution,
+});

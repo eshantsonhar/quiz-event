@@ -1,25 +1,26 @@
-/**
- * @jest-environment jsdom
- */
+import { vi, type Mock } from "vitest";
 import {
-  COLORS,
-  MenuElementParams,
-  Slot,
   attackMenuElement,
   buildMenuElement,
+  COLORS,
+  MenuElementParams,
   rootMenuElement,
-} from "../../../src/client/graphics/layers/RadialMenuElements";
-import { GameView, PlayerView } from "../../../src/core/game/GameView";
-import { TileRef } from "../../../src/core/game/GameMap";
+  Slot,
+} from "../../../src/client/hud/layers/RadialMenuElements";
+import { BuildUnitIntentEvent } from "../../../src/client/Transport";
+import { GameView, PlayerView } from "../../../src/client/view";
 import { UnitType } from "../../../src/core/game/Game";
+import { TileRef } from "../../../src/core/game/GameMap";
 
-jest.mock("../../../src/client/Utils", () => ({
-  translateText: jest.fn((key: string) => key),
-  renderNumber: jest.fn((num: number) => num.toString()),
+vi.mock("../../../src/client/Utils", () => ({
+  translateText: vi.fn((key: string) => key),
+  renderNumber: vi.fn((num: number) => num.toString()),
 }));
 
-jest.mock("../../../src/client/graphics/layers/BuildMenu", () => {
-  const { UnitType } = jest.requireActual("../../../src/core/game/Game");
+vi.mock("../../../src/client/hud/layers/BuildMenu", async () => {
+  const { UnitType } = await vi.importActual<
+    typeof import("../../../src/core/game/Game")
+  >("../../../src/core/game/Game");
   return {
     flattenedBuildTable: [
       {
@@ -68,14 +69,14 @@ jest.mock("../../../src/client/graphics/layers/BuildMenu", () => {
   };
 });
 
-jest.mock("nanoid", () => ({
-  customAlphabet: jest.fn(() => jest.fn(() => "mock-id")),
+vi.mock("nanoid", () => ({
+  customAlphabet: vi.fn(() => vi.fn(() => "mock-id")),
 }));
 
-jest.mock("dompurify", () => ({
+vi.mock("dompurify", () => ({
   __esModule: true,
   default: {
-    sanitize: jest.fn((str: string) => str),
+    sanitize: vi.fn((str: string) => str),
   },
 }));
 
@@ -90,40 +91,66 @@ describe("RadialMenuElements", () => {
   beforeEach(() => {
     mockPlayer = {
       id: () => 1,
-      isAlliedWith: jest.fn(() => false),
-      isPlayer: jest.fn(() => true),
+      isAlliedWith: vi.fn(() => false),
+      isPlayer: vi.fn(() => true),
+      isTraitor: vi.fn(() => false),
+      isDisconnected: vi.fn(() => false),
     } as unknown as PlayerView;
 
     mockGame = {
-      inSpawnPhase: jest.fn(() => false),
-      owner: jest.fn(() => mockPlayer),
-      isLand: jest.fn(() => true),
-      config: jest.fn(() => ({
+      inSpawnPhase: vi.fn(() => false),
+      owner: vi.fn(() => mockPlayer),
+      isLand: vi.fn(() => true),
+      config: vi.fn(() => ({
         theme: () => ({
           territoryColor: () => ({
             lighten: () => ({ alpha: () => ({ toRgbString: () => "#fff" }) }),
           }),
         }),
-        isUnitDisabled: jest.fn(() => false),
+        isUnitDisabled: vi.fn(() => false),
       })),
     } as unknown as GameView;
 
     mockBuildMenu = {
-      canBuildOrUpgrade: jest.fn(() => true),
-      cost: jest.fn(() => 100),
-      count: jest.fn(() => 5),
-      sendBuildOrUpgrade: jest.fn(),
+      canBuildOrUpgrade: vi.fn(() => true),
+      cost: vi.fn(() => 100),
+      count: vi.fn(() => 5),
     };
 
     mockPlayerActions = {
       buildableUnits: [
-        { type: UnitType.City, canBuild: true },
-        { type: UnitType.Factory, canBuild: true },
-        { type: UnitType.AtomBomb, canBuild: true },
-        { type: UnitType.Warship, canBuild: true },
-        { type: UnitType.HydrogenBomb, canBuild: true },
-        { type: UnitType.MIRV, canBuild: true },
-        { type: UnitType.TransportShip, canBuild: true },
+        { type: UnitType.City, canBuild: true, canUpgrade: false, cost: 100n },
+        {
+          type: UnitType.Factory,
+          canBuild: true,
+          canUpgrade: false,
+          cost: 100n,
+        },
+        {
+          type: UnitType.AtomBomb,
+          canBuild: true,
+          canUpgrade: false,
+          cost: 100n,
+        },
+        {
+          type: UnitType.Warship,
+          canBuild: true,
+          canUpgrade: false,
+          cost: 100n,
+        },
+        {
+          type: UnitType.HydrogenBomb,
+          canBuild: true,
+          canUpgrade: false,
+          cost: 100n,
+        },
+        { type: UnitType.MIRV, canBuild: true, canUpgrade: false, cost: 100n },
+        {
+          type: UnitType.TransportShip,
+          canBuild: true,
+          canUpgrade: false,
+          cost: 100n,
+        },
       ],
       canAttack: true,
       interaction: {
@@ -147,8 +174,8 @@ describe("RadialMenuElements", () => {
       playerActionHandler: {} as any,
       playerPanel: {} as any,
       chatIntegration: {} as any,
-      eventBus: {} as any,
-      closeMenu: jest.fn(),
+      eventBus: { emit: vi.fn() } as any,
+      closeMenu: vi.fn(),
     };
   });
 
@@ -161,19 +188,19 @@ describe("RadialMenuElements", () => {
     });
 
     it("should be disabled during spawn phase", () => {
-      mockGame.inSpawnPhase = jest.fn(() => true);
+      mockGame.inSpawnPhase = vi.fn(() => true);
       expect(attackMenuElement.disabled(mockParams)).toBe(true);
     });
 
     it("should be enabled when not in spawn phase", () => {
-      mockGame.inSpawnPhase = jest.fn(() => false);
+      mockGame.inSpawnPhase = vi.fn(() => false);
       expect(attackMenuElement.disabled(mockParams)).toBe(false);
     });
 
     it("should return attack submenu with attack units only", () => {
       const enemyPlayer = {
         id: () => 2,
-        isPlayer: jest.fn(() => true),
+        isPlayer: vi.fn(() => true),
       } as unknown as PlayerView;
       mockParams.selected = enemyPlayer;
 
@@ -203,7 +230,7 @@ describe("RadialMenuElements", () => {
     it("should not include construction units in attack menu", () => {
       const enemyPlayer = {
         id: () => 2,
-        isPlayer: jest.fn(() => true),
+        isPlayer: vi.fn(() => true),
       } as unknown as PlayerView;
       mockParams.selected = enemyPlayer;
 
@@ -237,12 +264,12 @@ describe("RadialMenuElements", () => {
     });
 
     it("should be disabled during spawn phase", () => {
-      mockGame.inSpawnPhase = jest.fn(() => true);
+      mockGame.inSpawnPhase = vi.fn(() => true);
       expect(buildMenuElement.disabled(mockParams)).toBe(true);
     });
 
     it("should be enabled when not in spawn phase", () => {
-      mockGame.inSpawnPhase = jest.fn(() => false);
+      mockGame.inSpawnPhase = vi.fn(() => false);
       expect(buildMenuElement.disabled(mockParams)).toBe(false);
     });
 
@@ -299,51 +326,162 @@ describe("RadialMenuElements", () => {
       expect(rootMenuElement.disabled(mockParams)).toBe(false);
     });
 
-    it("should show build menu on own territory", () => {
+    it("should show build and delete menu on own territory", () => {
       const subMenu = rootMenuElement.subMenu!(mockParams);
       const buildMenu = subMenu.find((item) => item.id === Slot.Build);
       const attackMenu = subMenu.find((item) => item.id === Slot.Attack);
+      const deleteMenu = subMenu.find((item) => item.id === Slot.Delete);
 
       expect(buildMenu).toBeDefined();
       expect(attackMenu).toBeUndefined();
+      expect(deleteMenu).toBeDefined();
     });
 
-    it("should show attack menu on enemy territory", () => {
+    it("should show attack and boat menu on enemy territory", () => {
       const enemyPlayer = {
         id: () => 2,
-        isPlayer: jest.fn(() => true),
+        isPlayer: vi.fn(() => true),
       } as unknown as PlayerView;
-      mockGame.owner = jest.fn(() => enemyPlayer);
+      mockGame.owner = vi.fn(() => enemyPlayer);
 
       const subMenu = rootMenuElement.subMenu!(mockParams);
       const buildMenu = subMenu.find((item) => item.id === Slot.Build);
       const attackMenu = subMenu.find((item) => item.id === Slot.Attack);
+      const boatMenu = subMenu.find((item) => item.id === Slot.Boat);
 
       expect(attackMenu).toBeDefined();
       expect(buildMenu).toBeUndefined();
+      expect(boatMenu).toBeDefined();
     });
 
-    it("should include info and boat menus in both cases", () => {
+    it("should include info menu in both cases", () => {
       const subMenu = rootMenuElement.subMenu!(mockParams);
       const infoMenu = subMenu.find((item) => item.id === Slot.Info);
-      const boatMenu = subMenu.find((item) => item.id === Slot.Boat);
 
       expect(infoMenu).toBeDefined();
-      expect(boatMenu).toBeDefined();
     });
 
     it("should handle ally menu correctly", () => {
       const allyPlayer = {
         id: () => 2,
-        isAlliedWith: jest.fn(() => true),
-        isPlayer: jest.fn(() => true),
+        isAlliedWith: vi.fn(() => true),
+        isPlayer: vi.fn(() => true),
+        isTraitor: vi.fn(() => false),
+        isDisconnected: vi.fn(() => false),
       } as unknown as PlayerView;
       mockParams.selected = allyPlayer;
+      mockGame.owner = vi.fn(() => allyPlayer);
 
       const subMenu = rootMenuElement.subMenu!(mockParams);
       const allyMenu = subMenu.find((item) => item.id === "ally_break");
 
       expect(allyMenu).toBeDefined();
+    });
+
+    it("should show extend element when inAllianceExtensionWindow is true", () => {
+      const allyPlayer = {
+        id: () => 2,
+        isAlliedWith: vi.fn(() => true),
+        isPlayer: vi.fn(() => true),
+      } as unknown as PlayerView;
+      mockParams.selected = allyPlayer;
+      mockGame.owner = vi.fn(() => allyPlayer);
+      mockPlayerActions.interaction = {
+        ...mockPlayerActions.interaction,
+        canBreakAlliance: true,
+        allianceInfo: {
+          expiresAt: 100,
+          inExtensionWindow: true,
+          myPlayerAgreedToExtend: true,
+          otherAgreedToExtend: false,
+          canExtend: false,
+        },
+      };
+
+      const subMenu = rootMenuElement.subMenu!(mockParams);
+      const extendMenu = subMenu.find((item) => item.id === "ally_extend");
+
+      expect(extendMenu).toBeDefined();
+    });
+
+    it("should not show extend element when inAllianceExtensionWindow is false", () => {
+      const allyPlayer = {
+        id: () => 2,
+        isAlliedWith: vi.fn(() => true),
+        isPlayer: vi.fn(() => true),
+      } as unknown as PlayerView;
+      mockParams.selected = allyPlayer;
+      mockGame.owner = vi.fn(() => allyPlayer);
+      mockPlayerActions.interaction = {
+        ...mockPlayerActions.interaction,
+        canBreakAlliance: true,
+        allianceInfo: {
+          expiresAt: 100,
+          inExtensionWindow: false,
+          myPlayerAgreedToExtend: false,
+          otherAgreedToExtend: false,
+          canExtend: false,
+        },
+      };
+
+      const subMenu = rootMenuElement.subMenu!(mockParams);
+      const extendMenu = subMenu.find((item) => item.id === "ally_extend");
+
+      expect(extendMenu).toBeUndefined();
+    });
+
+    it("should show extend element as disabled when canExtend is false", () => {
+      const allyPlayer = {
+        id: () => 2,
+        isAlliedWith: vi.fn(() => true),
+        isPlayer: vi.fn(() => true),
+      } as unknown as PlayerView;
+      mockParams.selected = allyPlayer;
+      mockGame.owner = vi.fn(() => allyPlayer);
+      mockPlayerActions.interaction = {
+        ...mockPlayerActions.interaction,
+        canBreakAlliance: true,
+        allianceInfo: {
+          expiresAt: 100,
+          inExtensionWindow: true,
+          myPlayerAgreedToExtend: true,
+          otherAgreedToExtend: false,
+          canExtend: false,
+        },
+      };
+
+      const subMenu = rootMenuElement.subMenu!(mockParams);
+      const extendMenu = subMenu.find((item) => item.id === "ally_extend");
+
+      expect(extendMenu).toBeDefined();
+      expect(extendMenu!.disabled(mockParams)).toBe(true);
+    });
+
+    it("should show extend element as enabled when canExtend is true", () => {
+      const allyPlayer = {
+        id: () => 2,
+        isAlliedWith: vi.fn(() => true),
+        isPlayer: vi.fn(() => true),
+      } as unknown as PlayerView;
+      mockParams.selected = allyPlayer;
+      mockGame.owner = vi.fn(() => allyPlayer);
+      mockPlayerActions.interaction = {
+        ...mockPlayerActions.interaction,
+        canBreakAlliance: true,
+        allianceInfo: {
+          expiresAt: 100,
+          inExtensionWindow: true,
+          myPlayerAgreedToExtend: false,
+          otherAgreedToExtend: false,
+          canExtend: true,
+        },
+      };
+
+      const subMenu = rootMenuElement.subMenu!(mockParams);
+      const extendMenu = subMenu.find((item) => item.id === "ally_extend");
+
+      expect(extendMenu).toBeDefined();
+      expect(extendMenu!.disabled(mockParams)).toBe(false);
     });
   });
 
@@ -357,7 +495,9 @@ describe("RadialMenuElements", () => {
 
       if (cityElement!.action) {
         cityElement!.action(mockParams);
-        expect(mockBuildMenu.sendBuildOrUpgrade).toHaveBeenCalled();
+        expect(mockParams.eventBus.emit).toHaveBeenCalledWith(
+          expect.any(BuildUnitIntentEvent),
+        );
         expect(mockParams.closeMenu).toHaveBeenCalled();
       }
     });
@@ -365,7 +505,7 @@ describe("RadialMenuElements", () => {
     it("should execute attack action correctly", () => {
       const enemyPlayer = {
         id: () => 2,
-        isPlayer: jest.fn(() => true),
+        isPlayer: vi.fn(() => true),
       } as unknown as PlayerView;
       mockParams.selected = enemyPlayer;
 
@@ -380,23 +520,158 @@ describe("RadialMenuElements", () => {
 
       if (atomBombElement!.action) {
         atomBombElement!.action(mockParams);
-        expect(mockBuildMenu.sendBuildOrUpgrade).toHaveBeenCalled();
+        expect(mockParams.eventBus.emit).toHaveBeenCalledWith(
+          expect.any(BuildUnitIntentEvent),
+        );
         expect(mockParams.closeMenu).toHaveBeenCalled();
       }
     });
 
     it("should not execute action when buildable unit is not found", () => {
       mockPlayerActions.buildableUnits = [];
-      mockBuildMenu.canBuildOrUpgrade = jest.fn(() => false);
+      mockBuildMenu.canBuildOrUpgrade = vi.fn(() => false);
 
       const subMenu = buildMenuElement.subMenu!(mockParams);
       const cityElement = subMenu.find((item) => item.id === "build_City");
 
       if (cityElement!.action) {
         cityElement!.action(mockParams);
-        expect(mockBuildMenu.sendBuildOrUpgrade).not.toHaveBeenCalled();
+        expect(mockParams.eventBus.emit).not.toHaveBeenCalled();
         expect(mockParams.closeMenu).not.toHaveBeenCalled();
       }
+    });
+
+    it("offers x1 plus the largest affordable bulk amount", () => {
+      mockPlayerActions.buildableUnits = [
+        {
+          type: UnitType.City,
+          canBuild: true,
+          canUpgrade: 123,
+          cost: 100n,
+          upgradeCosts: [100n, 250n, 450n, 700n, 1000n],
+        },
+      ];
+
+      const subMenu = buildMenuElement.subMenu!(mockParams);
+      const cityElement = subMenu.find((item) => item.id === "build_City");
+
+      // Only x1 affordable: no submenu — the click upgrades x1 directly.
+      (mockGame as any).myPlayer = vi.fn(() => ({ gold: () => 249n }));
+      expect(cityElement!.subMenu!(mockParams)).toHaveLength(0);
+
+      // 999 covers four upgrades: always the fixed x1/x5/x10/xMax slots,
+      // with unexecutable steps disabled and the max slot at x4.
+      (mockGame as any).myPlayer = vi.fn(() => ({ gold: () => 999n }));
+      let options = cityElement!.subMenu!(mockParams);
+      expect(options.map((o) => o.id)).toEqual([
+        `upgrade_${UnitType.City}_1`,
+        `upgrade_${UnitType.City}_5`,
+        `upgrade_${UnitType.City}_10`,
+        `upgrade_${UnitType.City}_max`,
+      ]);
+      expect(options.map((o) => o.disabled(mockParams))).toEqual([
+        false,
+        true,
+        true,
+        false,
+      ]);
+      options[3].action!(mockParams);
+      expect(mockParams.eventBus.emit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ amount: 4 }),
+      );
+
+      // The full x5 total: the x5 slot becomes executable.
+      (mockGame as any).myPlayer = vi.fn(() => ({ gold: () => 1000n }));
+      options = cityElement!.subMenu!(mockParams);
+      expect(options.map((o) => o.disabled(mockParams))).toEqual([
+        false,
+        false,
+        true,
+        false,
+      ]);
+    });
+
+    it("caps the nuke bulk amount at loaded silo tubes", () => {
+      const enemyPlayer = {
+        id: () => 2,
+        isPlayer: vi.fn(() => true),
+      } as unknown as PlayerView;
+      mockParams.selected = enemyPlayer;
+
+      const subMenu = attackMenuElement.subMenu!(mockParams);
+      const atomBombElement = subMenu.find(
+        (item) => item.id === "attack_Atom Bomb",
+      );
+
+      const slotIds = [
+        `upgrade_${UnitType.AtomBomb}_1`,
+        `upgrade_${UnitType.AtomBomb}_2`,
+        `upgrade_${UnitType.AtomBomb}_5`,
+        `upgrade_${UnitType.AtomBomb}_max`,
+      ];
+
+      // Gold for five bombs but only two loaded tubes (level-2 silo):
+      // fixed x1/x2/x5/xMax slots, x5 disabled, max fires 2.
+      (mockGame as any).myPlayer = vi.fn(() => ({
+        gold: () => 1_000_000n,
+        readyMissileCount: () => 2,
+      }));
+      let options = atomBombElement!.subMenu!(mockParams);
+      expect(options.map((o) => o.id)).toEqual(slotIds);
+      expect(options.map((o) => o.disabled(mockParams))).toEqual([
+        false,
+        false,
+        true,
+        false,
+      ]);
+      options[3].action!(mockParams);
+      expect(mockParams.eventBus.emit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ amount: 2 }),
+      );
+
+      // Gold for three bombs and plenty of tubes: gold caps the max at 3.
+      (mockGame as any).myPlayer = vi.fn(() => ({
+        gold: () => 350n,
+        readyMissileCount: () => 10,
+      }));
+      options = atomBombElement!.subMenu!(mockParams);
+      expect(options.map((o) => o.id)).toEqual(slotIds);
+      expect(options.map((o) => o.disabled(mockParams))).toEqual([
+        false,
+        false,
+        true,
+        false,
+      ]);
+      options[3].action!(mockParams);
+      expect(mockParams.eventBus.emit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ amount: 3 }),
+      );
+
+      // A single loaded tube: no submenu — the click launches one bomb.
+      (mockGame as any).myPlayer = vi.fn(() => ({
+        gold: () => 1_000_000n,
+        readyMissileCount: () => 1,
+      }));
+      expect(atomBombElement!.subMenu!(mockParams)).toHaveLength(0);
+
+      // Plenty of gold and 12 loaded tubes: every slot executable, max
+      // fires 12.
+      (mockGame as any).myPlayer = vi.fn(() => ({
+        gold: () => 1_000_000n,
+        readyMissileCount: () => 12,
+      }));
+      options = atomBombElement!.subMenu!(mockParams);
+      expect(options.map((o) => o.id)).toEqual(slotIds);
+      expect(options.map((o) => o.disabled(mockParams))).toEqual([
+        false,
+        false,
+        false,
+        false,
+      ]);
+      options[3].action!(mockParams);
+      expect(mockParams.eventBus.emit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ amount: 12 }),
+      );
     });
   });
 
@@ -418,7 +693,7 @@ describe("RadialMenuElements", () => {
     it("should generate correct tooltip items for attack elements", () => {
       const enemyPlayer = {
         id: () => 2,
-        isPlayer: jest.fn(() => true),
+        isPlayer: vi.fn(() => true),
       } as unknown as PlayerView;
       mockParams.selected = enemyPlayer;
 
@@ -444,13 +719,17 @@ describe("RadialMenuElements", () => {
       const subMenu = buildMenuElement.subMenu!(mockParams);
       const cityElement = subMenu.find((item) => item.id === "build_City");
 
-      expect(cityElement!.color).toBe(COLORS.building);
+      expect(
+        (cityElement!.color as (params: MenuElementParams) => string)(
+          mockParams,
+        ),
+      ).toBe(COLORS.building);
     });
 
     it("should use correct colors for attack elements", () => {
       const enemyPlayer = {
         id: () => 2,
-        isPlayer: jest.fn(() => true),
+        isPlayer: vi.fn(() => true),
       } as unknown as PlayerView;
       mockParams.selected = enemyPlayer;
 
@@ -459,24 +738,34 @@ describe("RadialMenuElements", () => {
         (item) => item.id === "attack_Atom Bomb",
       );
 
-      expect(atomBombElement!.color).toBe(COLORS.attack);
+      expect(
+        (atomBombElement!.color as (params: MenuElementParams) => string)(
+          mockParams,
+        ),
+      ).toBe(COLORS.attack);
     });
 
-    it("should not set color when element is disabled", () => {
-      mockBuildMenu.canBuildOrUpgrade = jest.fn(() => false);
+    it("should use disabled color when element is disabled", () => {
+      mockBuildMenu.canBuildOrUpgrade = vi.fn(() => false);
 
       const subMenu = buildMenuElement.subMenu!(mockParams);
       const cityElement = subMenu.find((item) => item.id === "build_City");
 
-      expect(cityElement!.color).toBeUndefined();
+      expect(
+        (cityElement!.color as (params: MenuElementParams) => string)(
+          mockParams,
+        ),
+      ).toBe(COLORS.building);
     });
   });
 
   describe("Translation integration", () => {
-    it("should use translateText for tooltip items in build menu", () => {
-      const { translateText } = jest.requireMock("../../../src/client/Utils");
+    it("should use translateText for tooltip items in build menu", async () => {
+      const { translateText } = await vi.importMock<
+        typeof import("../../../src/client/Utils")
+      >("../../../src/client/Utils");
 
-      (translateText as jest.Mock).mockClear();
+      (translateText as Mock).mockClear();
 
       buildMenuElement.subMenu!(mockParams);
 
@@ -486,14 +775,16 @@ describe("RadialMenuElements", () => {
       expect(translateText).toHaveBeenCalledWith("unit_type.factory_desc");
     });
 
-    it("should use translateText for tooltip items in attack menu", () => {
-      const { translateText } = jest.requireMock("../../../src/client/Utils");
+    it("should use translateText for tooltip items in attack menu", async () => {
+      const { translateText } = await vi.importMock<
+        typeof import("../../../src/client/Utils")
+      >("../../../src/client/Utils");
 
-      (translateText as jest.Mock).mockClear();
+      (translateText as Mock).mockClear();
 
       const enemyPlayer = {
         id: () => 2,
-        isPlayer: jest.fn(() => true),
+        isPlayer: vi.fn(() => true),
       } as unknown as PlayerView;
       mockParams.selected = enemyPlayer;
 

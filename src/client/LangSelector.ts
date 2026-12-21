@@ -1,39 +1,20 @@
 import { LitElement, html } from "lit";
 import { customElement, state } from "lit/decorators.js";
+import { assetUrl } from "../core/AssetUrls";
+import { desktopSteamLocale } from "./DesktopShell";
 import "./LanguageModal";
+import { LanguageModal } from "./LanguageModal";
+import { formatDebugTranslation } from "./Utils";
 
-import ar from "../../resources/lang/ar.json";
-import bg from "../../resources/lang/bg.json";
-import bn from "../../resources/lang/bn.json";
-import cs from "../../resources/lang/cs.json";
-import da from "../../resources/lang/da.json";
-import de from "../../resources/lang/de.json";
 import en from "../../resources/lang/en.json";
-import eo from "../../resources/lang/eo.json";
-import es from "../../resources/lang/es.json";
-import fi from "../../resources/lang/fi.json";
-import fr from "../../resources/lang/fr.json";
-import gl from "../../resources/lang/gl.json";
-import he from "../../resources/lang/he.json";
-import hi from "../../resources/lang/hi.json";
-import hu from "../../resources/lang/hu.json";
-import it from "../../resources/lang/it.json";
-import ja from "../../resources/lang/ja.json";
-import ko from "../../resources/lang/ko.json";
-import mk from "../../resources/lang/mk.json";
-import nl from "../../resources/lang/nl.json";
-import pl from "../../resources/lang/pl.json";
-import pt_BR from "../../resources/lang/pt-BR.json";
-import pt_PT from "../../resources/lang/pt-PT.json";
-import ru from "../../resources/lang/ru.json";
-import sh from "../../resources/lang/sh.json";
-import sk from "../../resources/lang/sk.json";
-import sl from "../../resources/lang/sl.json";
-import sv_SE from "../../resources/lang/sv-SE.json";
-import tp from "../../resources/lang/tp.json";
-import tr from "../../resources/lang/tr.json";
-import uk from "../../resources/lang/uk.json";
-import zh_CN from "../../resources/lang/zh-CN.json";
+import metadata from "../../resources/lang/metadata.json";
+
+type LanguageMetadata = {
+  code: string;
+  native: string;
+  en: string;
+  svg: string;
+};
 
 @customElement("lang-selector")
 export class LangSelector extends LitElement {
@@ -41,45 +22,12 @@ export class LangSelector extends LitElement {
   @state() public defaultTranslations: Record<string, string> | undefined;
   @state() public currentLang: string = "en";
   @state() private languageList: any[] = [];
-  @state() private showModal: boolean = false;
   @state() private debugMode: boolean = false;
+  @state() isVisible = true;
 
   private debugKeyPressed: boolean = false;
-
-  private languageMap: Record<string, any> = {
-    ar,
-    bg,
-    bn,
-    de,
-    en,
-    es,
-    eo,
-    fr,
-    it,
-    hi,
-    hu,
-    ja,
-    nl,
-    pl,
-    "pt-PT": pt_PT,
-    "pt-BR": pt_BR,
-    ru,
-    sh,
-    tr,
-    tp,
-    uk,
-    cs,
-    he,
-    da,
-    fi,
-    "sv-SE": sv_SE,
-    "zh-CN": zh_CN,
-    ko,
-    mk,
-    gl,
-    sl,
-    sk,
-  };
+  private languageMetadata: LanguageMetadata[] = metadata;
+  private languageCache = new Map<string, Record<string, string>>();
 
   createRenderRoot() {
     return this;
@@ -89,7 +37,25 @@ export class LangSelector extends LitElement {
     super.connectedCallback();
     this.setupDebugKey();
     this.initializeLanguage();
+    window.addEventListener(
+      "language-selected",
+      this.handleLanguageSelected as EventListener,
+    );
   }
+
+  disconnectedCallback() {
+    super.disconnectedCallback();
+    window.removeEventListener(
+      "language-selected",
+      this.handleLanguageSelected as EventListener,
+    );
+  }
+
+  private handleLanguageSelected = (e: CustomEvent) => {
+    if (e.detail && e.detail.lang) {
+      this.changeLanguage(e.detail.lang);
+    }
+  };
 
   private setupDebugKey() {
     window.addEventListener("keydown", (e) => {
@@ -102,10 +68,13 @@ export class LangSelector extends LitElement {
 
   private getClosestSupportedLang(lang: string): string {
     if (!lang) return "en";
-    if (lang in this.languageMap) return lang;
+    if (lang === "debug") return "debug";
+    const supported = new Set(this.languageMetadata.map((entry) => entry.code));
+    if (supported.has(lang)) return lang;
 
     const base = lang.slice(0, 2);
-    const candidates = Object.keys(this.languageMap).filter((key) =>
+    if (supported.has(base)) return base;
+    const candidates = Array.from(supported).filter((key) =>
       key.startsWith(base),
     );
     if (candidates.length > 0) {
@@ -116,46 +85,104 @@ export class LangSelector extends LitElement {
     return "en";
   }
 
+  /**
+   * The locale to default to when the player has never chosen one.
+   *
+   * On the Steam desktop build the shell reports the locale the player's Steam
+   * is set to, which is a better signal than navigator.language -- there the
+   * OS locale, which ignores Steam entirely.
+   *
+   * But only when Steam actually said something. Steam offers about thirty UI
+   * languages and we ship forty, and English is ALSO Steam's fallback for a
+   * language it cannot express: a player whose system is Estonian cannot have
+   * Estonian Steam, so theirs reports English. "The player wants English" and
+   * "Steam has no way to say what this player reads" are the same answer, so
+   * an answer that lands on English is treated as no answer and the OS locale
+   * decides -- which is what this did before Steam was consulted at all.
+   *
+   * Tested on the RESOLVED language rather than the raw tag, so a Steam
+   * language we ship no translation for (Thai, Romanian, Norwegian) counts as
+   * uninformative for the same reason and by the same path.
+   *
+   * The case this deliberately gets wrong: someone who genuinely wants English
+   * while their system is German now gets German. That is exactly what they
+   * got before the shell reported anything, so it is an old imperfection left
+   * standing rather than a new one -- and the in-game picker settles it for
+   * good, because a saved choice outranks both of these.
+   */
+  private defaultLocale(): string {
+    const osLocale = navigator.language;
+    const steamLocale = desktopSteamLocale();
+    if (steamLocale === null) return osLocale;
+    return this.getClosestSupportedLang(steamLocale) === "en"
+      ? osLocale
+      : steamLocale;
+  }
+
   private async initializeLanguage() {
-    const browserLocale = navigator.language;
+    // A saved choice is the last word on every platform. Everything else is
+    // just how the DEFAULT is picked -- see defaultLocale, and note it is
+    // consulted afresh each launch rather than persisted, so a player who
+    // changes their Steam language sees the game follow.
+    const browserLocale = this.defaultLocale();
     const savedLang = localStorage.getItem("lang");
     const userLang = this.getClosestSupportedLang(savedLang ?? browserLocale);
 
-    this.defaultTranslations = this.loadLanguage("en");
-    this.translations = this.loadLanguage(userLang);
+    const [defaultTranslations, translations] = await Promise.all([
+      this.loadLanguage("en"),
+      this.loadLanguage(userLang),
+    ]);
+
+    this.defaultTranslations = defaultTranslations;
+    this.translations = translations;
     this.currentLang = userLang;
 
     await this.loadLanguageList();
     this.applyTranslation();
   }
 
-  private loadLanguage(lang: string): Record<string, string> {
-    const language = this.languageMap[lang] ?? {};
-    const flat = flattenTranslations(language);
-    return flat;
+  private async loadLanguage(lang: string): Promise<Record<string, string>> {
+    if (!lang) return {};
+    const cached = this.languageCache.get(lang);
+    if (cached) return cached;
+
+    if (lang === "debug") {
+      const empty: Record<string, string> = {};
+      this.languageCache.set(lang, empty);
+      return empty;
+    }
+
+    if (lang === "en") {
+      const flat = flattenTranslations(en);
+      this.languageCache.set(lang, flat);
+      return flat;
+    }
+
+    try {
+      const response = await fetch(
+        assetUrl(`lang/${encodeURIComponent(lang)}.json`),
+      );
+      if (!response.ok) {
+        throw new Error(`Failed to fetch language ${lang}: ${response.status}`);
+      }
+      const language = (await response.json()) as Record<string, any>;
+      const flat = flattenTranslations(language);
+      this.languageCache.set(lang, flat);
+      return flat;
+    } catch (err) {
+      console.warn(`Failed to load language ${lang}:`, err);
+      return {};
+    }
   }
 
   private async loadLanguageList() {
     try {
-      const data = this.languageMap;
       let list: any[] = [];
 
       const browserLang = new Intl.Locale(navigator.language).language;
 
-      for (const langCode of Object.keys(data)) {
-        const langData = data[langCode].lang;
-        if (!langData) continue;
-
-        list.push({
-          code: langData.lang_code ?? langCode,
-          native: langData.native ?? langCode,
-          en: langData.en ?? langCode,
-          svg: langData.svg ?? langCode,
-        });
-      }
-
       let debugLang: any = null;
-      if (this.debugKeyPressed) {
+      if (this.debugKeyPressed || this.currentLang === "debug") {
         debugLang = {
           code: "debug",
           native: "Debug",
@@ -163,6 +190,16 @@ export class LangSelector extends LitElement {
           svg: "xx",
         };
         this.debugMode = true;
+      }
+
+      for (const langData of this.languageMetadata) {
+        if (langData.code === "debug" && !debugLang) continue;
+        list.push({
+          code: langData.code,
+          native: langData.native,
+          en: langData.en,
+          svg: langData.svg,
+        });
       }
 
       const currentLangEntry = list.find((l) => l.code === this.currentLang);
@@ -194,25 +231,28 @@ export class LangSelector extends LitElement {
 
       this.languageList = finalList;
     } catch (err) {
-      console.error("Failed to load language list:", err);
+      console.warn("Failed to load language list:", err);
     }
   }
 
-  private changeLanguage(lang: string) {
+  private async changeLanguage(lang: string) {
     localStorage.setItem("lang", lang);
-    this.translations = this.loadLanguage(lang);
+    this.translations = await this.loadLanguage(lang);
     this.currentLang = lang;
     this.applyTranslation();
-    this.showModal = false;
   }
 
   private applyTranslation() {
     const components = [
       "single-player-modal",
       "host-lobby-modal",
-      "join-private-lobby-modal",
+      "map-picker",
+      "join-lobby-modal",
       "emoji-table",
-      "leader-board",
+      "player-stats",
+      "team-stats",
+      "leaderboard-player-list",
+      "leaderboard-clan-table",
       "build-menu",
       "win-modal",
       "game-starting-modal",
@@ -222,11 +262,35 @@ export class LangSelector extends LitElement {
       "help-modal",
       "settings-modal",
       "username-input",
-      "public-lobby",
+      "game-mode-selector",
+      "graphics-preset-selector",
       "user-setting",
       "o-modal",
       "o-button",
-      "territory-patterns-modal",
+      "inventory-modal",
+      "store-modal",
+      "cosmetic-card",
+      "cosmetic-info",
+      "cosmetic-preview",
+      "difficulty-info",
+      "inventory-loadout-bar",
+      "purchase-button",
+      "custom-currency-card",
+      "fluent-slider",
+      "news-modal",
+      "account-modal",
+      "game-stats-modal",
+      "player-profile-modal",
+      "game-info-view",
+      "ranking-controls",
+      "leaderboard-modal",
+      "effects-grid",
+      "token-login",
+      "tribes-panel",
+      "steam-wishlist",
+      "steam-wishlist-button",
+      "streaming-now",
+      "tutorial-panel",
     ];
 
     document.title = this.translateText("main.title") ?? document.title;
@@ -242,6 +306,27 @@ export class LangSelector extends LitElement {
       element.textContent = text;
     });
 
+    const applyAttributeTranslation = (
+      dataAttr: string,
+      targetAttr: string,
+    ): void => {
+      document.querySelectorAll(`[${dataAttr}]`).forEach((element) => {
+        const key = element.getAttribute(dataAttr);
+        if (key === null) return;
+        const text = this.translateText(key);
+        if (text === null) {
+          console.warn(`Translation key not found: ${key}`);
+          return;
+        }
+        element.setAttribute(targetAttr, text);
+      });
+    };
+
+    applyAttributeTranslation("data-i18n-title", "title");
+    applyAttributeTranslation("data-i18n-alt", "alt");
+    applyAttributeTranslation("data-i18n-aria-label", "aria-label");
+    applyAttributeTranslation("data-i18n-placeholder", "placeholder");
+
     components.forEach((tag) => {
       document.querySelectorAll(tag).forEach((el) => {
         if (typeof (el as any).requestUpdate === "function") {
@@ -255,6 +340,10 @@ export class LangSelector extends LitElement {
     key: string,
     params: Record<string, string | number> = {},
   ): string {
+    if (this.currentLang === "debug") {
+      return formatDebugTranslation(key, params);
+    }
+
     let text: string | undefined;
     if (this.translations && key in this.translations) {
       text = this.translations[key];
@@ -273,13 +362,31 @@ export class LangSelector extends LitElement {
     return text;
   }
 
-  private openModal() {
+  private async openModal() {
     this.debugMode = this.debugKeyPressed;
-    this.showModal = true;
-    this.loadLanguageList();
+    await this.loadLanguageList();
+
+    const languageModal = document.getElementById(
+      "page-language",
+    ) as LanguageModal;
+
+    if (languageModal) {
+      languageModal.languageList = [...this.languageList];
+      languageModal.currentLang = this.currentLang;
+      // Use the navigation system
+      window.showPage?.("page-language");
+    }
+  }
+
+  public close() {
+    this.isVisible = false;
+    this.requestUpdate();
   }
 
   render() {
+    if (!this.isVisible) {
+      return html``;
+    }
     const currentLang =
       this.languageList.find((l) => l.code === this.currentLang) ??
       (this.currentLang === "debug"
@@ -296,33 +403,20 @@ export class LangSelector extends LitElement {
           });
 
     return html`
-      <div class="container__row">
-        <button
-          id="lang-selector"
-          @click=${this.openModal}
-          class="c-button c-button--secondary text-center appearance-none w-full p-3 font-medium
-          text-sm sm:text-base lg:text-lg rounded-md border-none cursor-pointer
-          transition-colors duration-300 flex items-center gap-2
-          justify-center"
-        >
-          <img
-            id="lang-flag"
-            class="w-12 h-8"
-            src="/flags/${currentLang.svg}.svg"
-            alt="flag"
-          />
-          <span id="lang-name">${currentLang.native} (${currentLang.en})</span>
-        </button>
-      </div>
-
-      <language-modal
-        .visible=${this.showModal}
-        .languageList=${this.languageList}
-        .currentLang=${this.currentLang}
-        @language-selected=${(e: CustomEvent) =>
-          this.changeLanguage(e.detail.lang)}
-        @close-modal=${() => (this.showModal = false)}
-      ></language-modal>
+      <button
+        id="lang-selector"
+        title="Change Language"
+        @click=${this.openModal}
+        class="border-none bg-none cursor-pointer p-0 flex items-center justify-center transition-transform duration-200 hover:scale-[1.1] active:scale-[0.9] opacity-60 hover:opacity-100 w-[40px] h-[40px] lg:w-[56px] lg:h-[56px]"
+      >
+        <img
+          id="lang-flag"
+          class="object-contain pointer-events-none transition-all w-[40px] h-[40px] lg:w-[48px] lg:h-[48px]"
+          src=${assetUrl(`flags/${currentLang.svg}.svg`)}
+          alt="flag"
+          draggable="false"
+        />
+      </button>
     `;
   }
 }
@@ -332,18 +426,20 @@ function flattenTranslations(
   parentKey = "",
   result: Record<string, string> = {},
 ): Record<string, string> {
-  for (const key in obj) {
+  for (const key of Object.keys(obj)) {
     const value = obj[key];
     const fullKey = parentKey ? `${parentKey}.${key}` : key;
-
     if (typeof value === "string") {
       result[fullKey] = value;
-    } else if (value && typeof value === "object" && !Array.isArray(value)) {
+    } else if (
+      typeof value === "object" &&
+      value !== null &&
+      !Array.isArray(value)
+    ) {
       flattenTranslations(value, fullKey, result);
     } else {
       console.warn("Unknown type", typeof value, value);
     }
   }
-
   return result;
 }

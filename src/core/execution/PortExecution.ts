@@ -1,20 +1,27 @@
-import { Execution, Game, Player, Unit, UnitType } from "../game/Game";
+import { z } from "zod";
+import { Execution, Game, Unit, UnitType } from "../game/Game";
 import { PseudoRandom } from "../PseudoRandom";
-import { TileRef } from "../game/GameMap";
+import { execSnapshotType } from "../snapshot/ExecutionSnapshot";
+import type {
+  ExecRecord,
+  SnapshotReader,
+  SnapshotWriter,
+} from "../snapshot/SnapshotContext";
+import { zInt, zRandom, zRef } from "../snapshot/SnapshotType";
 import { TradeShipExecution } from "./TradeShipExecution";
 import { TrainStationExecution } from "./TrainStationExecution";
 
 export class PortExecution implements Execution {
   private active = true;
-  private mg: Game | undefined;
-  private port: Unit | null = null;
-  private random: PseudoRandom | undefined;
-  private checkOffset: number | undefined;
+  private mg: Game;
+  private port: Unit;
+  private random: PseudoRandom;
+  private checkOffset: number;
+  private tradeShipSpawnRejections = 0;
 
-  constructor(
-    private player: Player,
-    private readonly tile: TileRef,
-  ) {}
+  constructor(port: Unit) {
+    this.port = port;
+  }
 
   init(mg: Game, ticks: number): void {
     this.mg = mg;
@@ -23,21 +30,8 @@ export class PortExecution implements Execution {
   }
 
   tick(ticks: number): void {
-    if (this.mg === undefined) throw new Error("Not initialized");
-    if (this.random === undefined) throw new Error("Not initialized");
-    if (this.checkOffset === undefined) throw new Error("Not initialized");
-    if (this.port === null) {
-      const { tile } = this;
-      const spawn = this.player.canBuild(UnitType.Port, tile);
-      if (spawn === false) {
-        console.warn(
-          `player ${this.player.id()} cannot build port at ${this.tile}`,
-        );
-        this.active = false;
-        return;
-      }
-      this.port = this.player.buildUnit(UnitType.Port, spawn, {});
-      this.createStation();
+    if (this.mg === null || this.random === null || this.checkOffset === null) {
+      throw new Error("Not initialized");
     }
 
     if (!this.port.isActive()) {
@@ -45,8 +39,12 @@ export class PortExecution implements Execution {
       return;
     }
 
-    if (this.player.id() !== this.port.owner().id()) {
-      this.player = this.port.owner();
+    if (this.port.isUnderConstruction()) {
+      return;
+    }
+
+    if (!this.port.hasTrainStation()) {
+      this.createStation();
     }
 
     // Only check every 10 ticks for performance.
@@ -58,14 +56,16 @@ export class PortExecution implements Execution {
       return;
     }
 
-    const ports = this.player.tradingPorts(this.port);
+    const ports = this.tradingPorts();
 
     if (ports.length === 0) {
       return;
     }
 
     const port = this.random.randElement(ports);
-    this.mg.addExecution(new TradeShipExecution(this.player, this.port, port));
+    this.mg.addExecution(
+      new TradeShipExecution(this.port.owner(), this.port, port),
+    );
   }
 
   isActive(): boolean {
@@ -77,30 +77,115 @@ export class PortExecution implements Execution {
   }
 
   shouldSpawnTradeShip(): boolean {
-    if (this.mg === undefined) throw new Error("Not initialized");
-    if (this.random === undefined) throw new Error("Not initialized");
     const numTradeShips = this.mg.unitCount(UnitType.TradeShip);
-    const spawnRate = this.mg.config().tradeShipSpawnRate(numTradeShips);
-    const level = this.port?.level() ?? 0;
-    for (let i = 0; i < level; i++) {
+    for (let i = 0; i < this.port!.level(); i++) {
+      const spawnRate = this.mg
+        .config()
+        .tradeShipSpawnRate(this.tradeShipSpawnRejections, numTradeShips);
       if (this.random.chance(spawnRate)) {
+        this.tradeShipSpawnRejections = 0;
         return true;
       }
+      this.tradeShipSpawnRejections++;
     }
     return false;
   }
 
   createStation(): void {
-    if (this.mg === undefined) throw new Error("Not initialized");
-    if (this.port !== null) {
-      const nearbyFactory = this.mg.hasUnitNearby(
-        this.port.tile(),
-        this.mg.config().trainStationMaxRange(),
-        UnitType.Factory,
-      );
-      if (nearbyFactory) {
-        this.mg.addExecution(new TrainStationExecution(this.port));
-      }
+    const nearbyFactory = this.mg.hasUnitNearby(
+      this.port.tile()!,
+      this.mg.config().trainStationMaxRange(),
+      UnitType.Factory,
+    );
+    if (nearbyFactory) {
+      this.mg.addExecution(new TrainStationExecution(this.port));
     }
   }
+
+  // It's a probability list, so if an element appears twice it's because it's
+  // twice more likely to be picked later.
+  tradingPorts(): Unit[] {
+    const sourceComponents = new Set<number>();
+    for (const neighbor of this.mg.neighbors(this.port!.tile())) {
+      if (!this.mg.isWater(neighbor)) continue;
+      const comp = this.mg.getWaterComponent(neighbor);
+      if (comp !== null) sourceComponents.add(comp);
+    }
+    const ports = this.mg
+      .players()
+      .filter((p) => p !== this.port!.owner() && p.canTrade(this.port!.owner()))
+      .flatMap((p) => p.units(UnitType.Port))
+      .filter((p) => {
+        for (const comp of sourceComponents) {
+          if (this.mg.hasWaterComponent(p.tile(), comp)) return true;
+        }
+        return false;
+      })
+      .sort((p1, p2) => {
+        return (
+          this.mg.manhattanDist(this.port!.tile(), p1.tile()) -
+          this.mg.manhattanDist(this.port!.tile(), p2.tile())
+        );
+      });
+
+    const weightedPorts: Unit[] = [];
+
+    for (const [i, otherPort] of ports.entries()) {
+      const expanded = new Array(otherPort.level()).fill(otherPort);
+      weightedPorts.push(...expanded);
+      const tooClose =
+        this.mg.manhattanDist(this.port!.tile(), otherPort.tile()) <
+        this.mg.config().tradeShipShortRangeDebuff();
+      const closeBonus =
+        i < this.mg.config().proximityBonusPortsNb(ports.length);
+      if (!tooClose && closeBonus) {
+        // If the port is close, but not too close, add it again
+        // to increase the chances of trading with it.
+        weightedPorts.push(...expanded);
+      }
+      if (!tooClose && this.port!.owner().isFriendly(otherPort.owner())) {
+        weightedPorts.push(...expanded);
+      }
+    }
+    return weightedPorts;
+  }
+
+  snapshot(w: SnapshotWriter): ExecRecord {
+    const initialized = this.mg !== undefined;
+    return PortExecutionSnapshot.write({
+      active: this.active,
+      port: w.unit(this.port),
+      init: initialized
+        ? { random: w.random(this.random), checkOffset: this.checkOffset }
+        : null,
+      tradeShipSpawnRejections: this.tradeShipSpawnRejections,
+    });
+  }
+
+  restoreSnapshot(s: PortState, r: SnapshotReader): void {
+    this.active = s.active;
+    this.port = r.unit(s.port);
+    if (s.init !== null) {
+      this.mg = r.game;
+      this.random = r.random(s.init.random);
+      this.checkOffset = s.init.checkOffset;
+    }
+    this.tradeShipSpawnRejections = s.tradeShipSpawnRejections;
+  }
 }
+
+const PortStateSchema = z.object({
+  active: z.boolean(),
+  port: zRef(),
+  // Set by init.
+  init: z.object({ random: zRandom(), checkOffset: zInt() }).nullable(),
+  tradeShipSpawnRejections: zInt(),
+});
+type PortState = z.infer<typeof PortStateSchema>;
+
+export const PortExecutionSnapshot = execSnapshotType({
+  name: "Port",
+  version: 1,
+  schema: PortStateSchema,
+  cls: () => PortExecution,
+});

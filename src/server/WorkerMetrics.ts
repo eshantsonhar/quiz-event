@@ -1,41 +1,47 @@
-import * as dotenv from "dotenv";
-import { MeterProvider, PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics";
-import { getOtelResource, getPromLabels } from "./OtelResource";
-import { GameManager } from "./GameManager";
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-http";
-import { getServerConfigFromServer } from "../core/configuration/ConfigLoader";
+import {
+  MeterProvider,
+  PeriodicExportingMetricReader,
+} from "@opentelemetry/sdk-metrics";
+import * as dotenv from "dotenv";
+import { GameManager } from "./GameManager";
+import { getOtelResource, getPromLabels } from "./OtelResource";
+import { ServerEnv } from "./ServerEnv";
+import { SingleplayerPresence } from "./SingleplayerPresence";
+import { WorkerLobbyService } from "./WorkerLobbyService";
 
 dotenv.config();
 
-export function initWorkerMetrics(gameManager: GameManager): void {
-  // Get server configuration
-  const config = getServerConfigFromServer();
-
+export function initWorkerMetrics(
+  gameManager: GameManager,
+  lobbyService: WorkerLobbyService,
+  singleplayerPresence: SingleplayerPresence,
+): void {
   // Create resource with worker information
   const resource = getOtelResource();
 
   // Configure auth headers
   const headers: Record<string, string> = {};
-  if (config.otelEnabled()) {
-    headers["Authorization"] = config.otelAuthHeader();
+  if (ServerEnv.otelEnabled()) {
+    headers["Authorization"] = "Basic " + ServerEnv.otelAuthHeader();
   }
 
   // Create metrics exporter
   const metricExporter = new OTLPMetricExporter({
+    url: `${ServerEnv.otelEndpoint()}/v1/metrics`,
     headers,
-    url: `${config.otelEndpoint()}/v1/metrics`,
   });
 
   // Configure the metric reader
   const metricReader = new PeriodicExportingMetricReader({
-    exportIntervalMillis: 15000, // Export metrics every 15 seconds
     exporter: metricExporter,
+    exportIntervalMillis: 15000, // Export metrics every 15 seconds
   });
 
   // Create a meter provider
   const meterProvider = new MeterProvider({
-    readers: [metricReader],
     resource,
+    readers: [metricReader],
   });
 
   // Get meter for creating metrics
@@ -56,6 +62,26 @@ export function initWorkerMetrics(gameManager: GameManager): void {
     },
   );
 
+  const lobbyClientsGauge = meter.createObservableGauge(
+    "openfront.lobby_clients.gauge",
+    {
+      description:
+        "Number of clients connected to the /lobbies WebSocket on this worker",
+    },
+  );
+
+  const singleplayerGamesGauge = meter.createObservableGauge(
+    "openfront.singleplayer_games.gauge",
+    {
+      description:
+        "Number of in-browser singleplayer games heartbeating to this worker",
+    },
+  );
+
+  const desyncsGauge = meter.createObservableGauge("openfront.desyncs.gauge", {
+    description: "Number of detected desyncs on active games on this worker",
+  });
+
   const memoryUsageGauge = meter.createObservableGauge(
     "openfront.memory_usage.bytes",
     {
@@ -63,19 +89,40 @@ export function initWorkerMetrics(gameManager: GameManager): void {
     },
   );
 
-  // Register callback for active games metric
   activeGamesGauge.addCallback((result) => {
     const count = gameManager.activeGames();
     result.observe(count, getPromLabels());
   });
 
-  // Register callback for connected clients metric
   connectedClientsGauge.addCallback((result) => {
-    const count = gameManager.activeClients();
+    const labels = getPromLabels();
+    for (const [platform, count] of gameManager.activeClientsByPlatform()) {
+      result.observe(count, { ...labels, "openfront.platform": platform });
+    }
+  });
+
+  lobbyClientsGauge.addCallback((result) => {
+    const labels = getPromLabels();
+    for (const [platform, count] of lobbyService.connectedClientsByPlatform()) {
+      result.observe(count, { ...labels, "openfront.platform": platform });
+    }
+  });
+
+  singleplayerGamesGauge.addCallback((result) => {
+    const labels = getPromLabels();
+    for (const [
+      platform,
+      count,
+    ] of singleplayerPresence.activeGamesByPlatform()) {
+      result.observe(count, { ...labels, "openfront.platform": platform });
+    }
+  });
+
+  desyncsGauge.addCallback((result) => {
+    const count = gameManager.desyncCount();
     result.observe(count, getPromLabels());
   });
 
-  // Register callback for memory usage metric
   memoryUsageGauge.addCallback((result) => {
     const memoryUsage = process.memoryUsage();
     result.observe(memoryUsage.heapUsed, getPromLabels());

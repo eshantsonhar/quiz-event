@@ -1,36 +1,45 @@
+import { getCdnBase } from "../AssetUrls";
 import {
+  BuildableUnit,
   Cell,
   PlayerActions,
   PlayerBorderTiles,
+  PlayerBuildableUnitType,
   PlayerID,
   PlayerProfile,
 } from "../game/Game";
-import { ClientID, GameStartInfo, Turn } from "../Schemas";
-import { ErrorUpdate, GameUpdateViewData } from "../game/GameUpdates";
 import { TileRef } from "../game/GameMap";
-import { WorkerMessage } from "./WorkerMessages";
+import { ErrorUpdate, GameUpdateViewData } from "../game/GameUpdates";
+import { ClientID, GameStartInfo, Turn } from "../Schemas";
 import { generateID } from "../Util";
+import { WorkerMessage } from "./WorkerMessages";
+
+// Inlined as a same-origin Blob (Vite's `?worker&inline`), sidestepping the
+// cross-origin `new Worker(url)` restriction that would otherwise apply when
+// the worker bundle is served from the CDN. The dynamic import keeps the
+// ~700 KB base64 payload in its own chunk, fetched when a game starts,
+// instead of inside the main bundle.
+async function createGameWorker(): Promise<Worker> {
+  const { default: GameWorker } =
+    await import("./Worker.worker.ts?worker&inline");
+  return new GameWorker();
+}
 
 export class WorkerClient {
-  private readonly worker: Worker;
+  private worker: Worker | null = null;
   private isInitialized = false;
-  private readonly messageHandlers: Map<string, (message: WorkerMessage) => void>;
+  private messageHandlers: Map<string, (message: WorkerMessage) => void>;
   private gameUpdateCallback?: (
     update: GameUpdateViewData | ErrorUpdate,
   ) => void;
 
   constructor(
-    private readonly gameStartInfo: GameStartInfo,
-    private readonly clientID: ClientID,
+    private gameStartInfo: GameStartInfo,
+    private clientID: ClientID | undefined,
+    /** Resume from this game snapshot instead of starting a new game. */
+    private snapshotToRestore?: Uint8Array,
   ) {
-    this.worker = new Worker(new URL("./Worker.worker.ts", import.meta.url));
     this.messageHandlers = new Map();
-
-    // Set up global message handler
-    this.worker.addEventListener(
-      "message",
-      this.handleWorkerMessage.bind(this),
-    );
   }
 
   private handleWorkerMessage(event: MessageEvent<WorkerMessage>) {
@@ -42,23 +51,35 @@ export class WorkerClient {
           this.gameUpdateCallback(message.gameUpdate);
         }
         break;
+      case "game_update_batch":
+        if (this.gameUpdateCallback && message.gameUpdates) {
+          for (const gu of message.gameUpdates) {
+            this.gameUpdateCallback(gu);
+          }
+        }
+        break;
+      case "game_error":
+        if (this.gameUpdateCallback && message.error) {
+          this.gameUpdateCallback(message.error);
+        }
+        break;
 
       case "initialized":
-      default: {
-        if (message.id === undefined) return;
-        const handler = this.messageHandlers.get(message.id);
-        if (handler === undefined) return;
-        try {
+      default:
+        if (message.id && this.messageHandlers.has(message.id)) {
+          const handler = this.messageHandlers.get(message.id)!;
           handler(message);
-        } finally {
           this.messageHandlers.delete(message.id);
         }
         break;
-      }
     }
   }
 
-  initialize(): Promise<void> {
+  async initialize(): Promise<void> {
+    const worker = await createGameWorker();
+    this.worker = worker;
+    worker.addEventListener("message", this.handleWorkerMessage.bind(this));
+
     return new Promise((resolve, reject) => {
       const messageId = generateID();
 
@@ -69,20 +90,21 @@ export class WorkerClient {
         }
       });
 
-      this.worker.postMessage({
-        clientID: this.clientID,
-        gameStartInfo: this.gameStartInfo,
-        id: messageId,
+      worker.postMessage({
         type: "init",
+        id: messageId,
+        gameStartInfo: this.gameStartInfo,
+        clientID: this.clientID,
+        cdnBase: getCdnBase(),
+        snapshot: this.snapshotToRestore,
       });
 
-      // Add timeout for initialization
       setTimeout(() => {
         if (!this.isInitialized) {
           this.messageHandlers.delete(messageId);
           reject(new Error("Worker initialization timeout"));
         }
-      }, 5000); // 5 second timeout
+      }, 60000);
     });
   }
 
@@ -98,15 +120,67 @@ export class WorkerClient {
       throw new Error("Worker not initialized");
     }
 
-    this.worker.postMessage({
-      turn,
+    this.worker!.postMessage({
       type: "turn",
+      turn,
     });
   }
 
-  sendHeartbeat() {
-    this.worker.postMessage({
-      type: "heartbeat",
+  /** Serializes the worker's game at its current tick (uncompressed). */
+  snapshot(gitCommit?: string): Promise<Uint8Array> {
+    return new Promise((resolve, reject) => {
+      if (!this.isInitialized) {
+        reject(new Error("Worker not initialized"));
+        return;
+      }
+
+      const messageId = generateID();
+
+      this.messageHandlers.set(messageId, (message) => {
+        if (message.type === "snapshot_result") {
+          if (message.snapshot === null) {
+            reject(new Error("Snapshot failed"));
+          } else {
+            resolve(message.snapshot);
+          }
+        }
+      });
+
+      this.worker!.postMessage({
+        type: "snapshot",
+        id: messageId,
+        gitCommit,
+      });
+    });
+  }
+
+  adminAction(action: {
+    action: "grant_city" | "add_troops" | "set_troops" | "add_gold";
+    clientID: ClientID;
+    x?: number;
+    y?: number;
+    level?: number;
+    amount?: number;
+  }): Promise<{ ok: boolean; message: string }> {
+    return new Promise((resolve, reject) => {
+      if (!this.isInitialized) {
+        reject(new Error("Worker not initialized"));
+        return;
+      }
+
+      const messageId = generateID();
+
+      this.messageHandlers.set(messageId, (message) => {
+        if (message.type === "admin_result") {
+          resolve({ ok: message.ok, message: message.message });
+        }
+      });
+
+      this.worker!.postMessage({
+        type: "admin_action",
+        id: messageId,
+        ...action,
+      });
     });
   }
 
@@ -128,10 +202,10 @@ export class WorkerClient {
         }
       });
 
-      this.worker.postMessage({
-        id: messageId,
-        playerID,
+      this.worker!.postMessage({
         type: "player_profile",
+        id: messageId,
+        playerID: playerID,
       });
     });
   }
@@ -154,50 +228,63 @@ export class WorkerClient {
         }
       });
 
-      this.worker.postMessage({
-        id: messageId,
-        playerID,
+      this.worker!.postMessage({
         type: "player_border_tiles",
+        id: messageId,
+        playerID: playerID,
       });
     });
   }
 
   playerInteraction(
     playerID: PlayerID,
-    x: number,
-    y: number,
+    x?: number,
+    y?: number,
+    units?: readonly PlayerBuildableUnitType[] | null,
   ): Promise<PlayerActions> {
     return new Promise((resolve, reject) => {
       if (!this.isInitialized) {
         reject(new Error("Worker not initialized"));
         return;
       }
-
       const messageId = generateID();
+      const cleanup = (timer: ReturnType<typeof setTimeout>) => {
+        clearTimeout(timer);
+        this.messageHandlers.delete(messageId);
+      };
+      const timeout = setTimeout(() => {
+        cleanup(timeout);
+        console.warn(`player_actions request timed out (request ${messageId})`);
+        reject(new Error("player_actions request timed out"));
+      }, 5000);
 
       this.messageHandlers.set(messageId, (message) => {
-        if (
-          message.type === "player_actions_result" &&
-          message.result !== undefined
-        ) {
+        if (message.type === "player_actions_result") {
+          cleanup(timeout);
           resolve(message.result);
+        } else if (message.type === "player_actions_error") {
+          cleanup(timeout);
+          reject(new Error(message.error));
         }
       });
 
-      this.worker.postMessage({
+      this.worker!.postMessage({
+        type: "player_actions",
         id: messageId,
         playerID,
-        type: "player_actions",
         x,
         y,
+        units,
       });
     });
   }
 
-  attackAveragePosition(
-    playerID: number,
-    attackID: string,
-  ): Promise<Cell | null> {
+  playerBuildables(
+    playerID: PlayerID,
+    x?: number,
+    y?: number,
+    units?: readonly PlayerBuildableUnitType[],
+  ): Promise<BuildableUnit[]> {
     return new Promise((resolve, reject) => {
       if (!this.isInitialized) {
         reject(new Error("Worker not initialized"));
@@ -208,23 +295,64 @@ export class WorkerClient {
 
       this.messageHandlers.set(messageId, (message) => {
         if (
-          message.type === "attack_average_position_result" &&
-          message.x !== undefined &&
-          message.y !== undefined
+          message.type === "player_buildables_result" &&
+          message.result !== undefined
         ) {
-          if (message.x === null || message.y === null) {
-            resolve(null);
-          } else {
-            resolve(new Cell(message.x, message.y));
-          }
+          resolve(message.result);
         }
       });
 
-      this.worker.postMessage({
-        attackID,
+      this.worker!.postMessage({
+        type: "player_buildables",
         id: messageId,
         playerID,
-        type: "attack_average_position",
+        x,
+        y,
+        units,
+      });
+    });
+  }
+
+  attackClusteredPositions(
+    playerID: number,
+    attackID?: string,
+  ): Promise<{ id: string; positions: Cell[] }[]> {
+    return new Promise((resolve, reject) => {
+      if (!this.isInitialized) {
+        reject(new Error("Worker not initialized"));
+        return;
+      }
+
+      const messageId = generateID();
+
+      const timeout = setTimeout(() => {
+        this.messageHandlers.delete(messageId);
+        reject(new Error("attack_clustered_positions request timed out"));
+      }, 5000);
+
+      this.messageHandlers.set(messageId, (message) => {
+        clearTimeout(timeout);
+        if (message.type !== "attack_clustered_positions_result") {
+          reject(
+            new Error(
+              `Unexpected message type for attackClusteredPositions: ${message.type}`,
+            ),
+          );
+          return;
+        }
+        resolve(
+          message.attacks.map((a) => ({
+            id: a.id,
+            positions: a.positions.map((c) => new Cell(c.x, c.y)),
+          })),
+        );
+      });
+
+      this.worker!.postMessage({
+        type: "attack_clustered_positions",
+        id: messageId,
+        playerID,
+        attackID,
       });
     });
   }
@@ -250,17 +378,17 @@ export class WorkerClient {
         }
       });
 
-      this.worker.postMessage({
-        id: messageId,
-        playerID,
-        targetTile,
+      this.worker!.postMessage({
         type: "transport_ship_spawn",
+        id: messageId,
+        playerID: playerID,
+        targetTile: targetTile,
       });
     });
   }
 
   cleanup() {
-    this.worker.terminate();
+    this.worker?.terminate();
     this.messageHandlers.clear();
     this.gameUpdateCallback = undefined;
   }

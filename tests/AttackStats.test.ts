@@ -1,38 +1,76 @@
-import { GOLD_INDEX_WAR, GOLD_INDEX_WORK } from "../src/core/StatsSchemas";
-import { Game, Player, PlayerInfo, PlayerType } from "../src/core/game/Game";
 import { AttackExecution } from "../src/core/execution/AttackExecution";
-import { SpawnExecution } from "../src/core/execution/SpawnExecution";
+import { Game, Player, PlayerInfo, PlayerType } from "../src/core/game/Game";
+import {
+  ATTACK_INDEX_MAX_RECV,
+  ATTACK_INDEX_RECV,
+  GOLD_INDEX_WAR,
+  GOLD_INDEX_WORK,
+} from "../src/core/StatsSchemas";
 import { setup } from "./util/Setup";
 
 let game: Game;
 let player1: Player;
 let player2: Player;
+const player1Info = new PlayerInfo(
+  "player1",
+  PlayerType.Human,
+  "player1",
+  "player1",
+);
+const player2Info = new PlayerInfo(
+  "player2",
+  PlayerType.Human,
+  "player2",
+  "player2",
+);
 
 describe("AttackStats", () => {
   beforeEach(async () => {
     game = await setup("plains", { infiniteTroops: true }, [
-      new PlayerInfo("player1", PlayerType.Human, "player1", "player1"),
-      new PlayerInfo("player2", PlayerType.Human, "player2", "player2"),
+      player1Info,
+      player2Info,
     ]);
 
     player1 = game.player("player1");
     player2 = game.player("player2");
-
-    game.addExecution(new SpawnExecution(player1.info(), game.ref(50, 50)));
-    game.addExecution(new SpawnExecution(player2.info(), game.ref(50, 55)));
-
-    while (game.inSpawnPhase()) {
-      game.executeNextTick();
-    }
+    player1.conquer(game.ref(50, 50));
+    player2.conquer(game.ref(50, 51));
+    player2.addGold(100n);
+    game.stats().goldWork(player2, 100n);
   });
 
   test("should increase war gold stat when a player is eliminated", () => {
     expect(player1.sharesBorderWith(player2)).toBeTruthy();
+    // Player2 must attack to be considered active (otherwise gold won't transfer)
+    game.addExecution(
+      new AttackExecution(1, player2, game.terraNullius().id()),
+    );
+    game.executeNextTick();
     performAttack(game, player1, player2);
     expectWarGoldStatIsIncreasedAfterKill(game, player1, player2);
   });
 
+  test("should NOT increase war gold stat when a inactive player is eliminated", () => {
+    expect(player1.sharesBorderWith(player2)).toBeTruthy();
+
+    const attackerStatsBefore = game.stats().stats()[player1.clientID()!];
+    const warGoldBefore = attackerStatsBefore?.gold?.[GOLD_INDEX_WAR] ?? 0n;
+
+    performAttack(game, player1, player2);
+
+    const attackerStatsAfter = game.stats().stats()[player1.clientID()!];
+    const warGoldAfter = attackerStatsAfter?.gold?.[GOLD_INDEX_WAR] ?? 0n;
+
+    expect(warGoldAfter).toBe(warGoldBefore);
+  });
+
   test("should increase war gold stat when elimination occurs via territory annexation", () => {
+    // Player2 must attack to be considered active (otherwise gold won't transfer)
+    game.addExecution(
+      new AttackExecution(1, player2, game.terraNullius().id()),
+    );
+    game.executeNextTick();
+
     // Mark every tile on the map as owned by player1
     for (let x = 0; x < game.map().width(); x++) {
       for (let y = 0; y < game.map().height(); y++) {
@@ -51,6 +89,33 @@ describe("AttackStats", () => {
     performAttack(game, player1, player2);
     expectWarGoldStatIsIncreasedAfterKill(game, player1, player2);
   });
+
+  test("records the merged total as the largest incoming attack, not one click", () => {
+    player1.addTroops(1000);
+    for (let i = 0; i < 3; i++) {
+      game.addExecution(new AttackExecution(20, player1, player2.id()));
+    }
+    game.executeNextTick();
+
+    const attacks = game.stats().stats()[player2.clientID()!]?.attacks;
+    expect(attacks?.[ATTACK_INDEX_RECV]).toBe(60n);
+    expect(attacks?.[ATTACK_INDEX_MAX_RECV]).toBe(60n);
+  });
+
+  test("records no maximum for an attack that is cancelled out on arrival", () => {
+    player1.addTroops(1000);
+    player2.addTroops(1000);
+    game.addExecution(new AttackExecution(50, player2, player1.id()));
+    game.executeNextTick();
+
+    game.addExecution(new AttackExecution(20, player1, player2.id()));
+    game.executeNextTick();
+
+    const attacks = game.stats().stats()[player2.clientID()!]?.attacks;
+    // The pre-existing RECV accounting still counts the launch, unchanged.
+    expect(attacks?.[ATTACK_INDEX_RECV]).toBe(20n);
+    expect(attacks?.[ATTACK_INDEX_MAX_RECV]).toBeUndefined();
+  });
 });
 
 function expectWarGoldStatIsIncreasedAfterKill(
@@ -65,11 +130,11 @@ function expectWarGoldStatIsIncreasedAfterKill(
   const attackerStats = game.stats().stats()[attacker.clientID()!];
   const defenderStats = game.stats().stats()[defender.clientID()!];
 
-  // Verify that all defender's gold was recorded as war gold in the attacker's stats
+  // Conqueror receives 50% of human defender's gold as war gold
   expect(attackerStats?.gold?.[GOLD_INDEX_WAR]).toBeDefined();
   expect(defenderStats?.gold?.[GOLD_INDEX_WORK]).toBeDefined();
   expect(attackerStats?.gold?.[GOLD_INDEX_WAR]).toBe(
-    defenderStats?.gold?.reduce((acc, g) => acc + g, 0n),
+    (defenderStats?.gold?.reduce((acc, g) => acc + g, 0n) ?? 0n) / 2n,
   );
 }
 
